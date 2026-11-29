@@ -471,6 +471,9 @@ export const SearchInput: React.FC<{
     <Search className="w-4 h-4 text-subtle absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden />
     <input
       type="search"
+      spellCheck={false}
+      autoCorrect="off"
+      autoCapitalize="off"
       value={value}
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
@@ -500,7 +503,7 @@ export function Segmented<T extends string>({
 }: {
   value: T;
   onChange: (v: T) => void;
-  options: { value: T; label: React.ReactNode; count?: number }[];
+  options: { value: T; label: React.ReactNode; count?: number; testId?: string }[];
   label: string;
 }) {
   return (
@@ -513,6 +516,7 @@ export function Segmented<T extends string>({
             type="button"
             role="tab"
             aria-selected={active}
+            data-testid={o.testId}
             onClick={() => onChange(o.value)}
             className={clsx(
               "h-7 px-2.5 rounded-control text-[13px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap",
@@ -996,7 +1000,9 @@ export const Modal: React.FC<{
     const onKey = (e: KeyboardEvent) => {
       if (!isTopModal(stackId.current)) return;
       if (e.key === "Escape") {
-        e.stopPropagation();
+        // Immediate: closing this dialog can make the one below it the top one before its own
+        // listener on the same event runs, which would close both.
+        e.stopImmediatePropagation();
         close();
       } else if (e.key === "Tab" && panel.current) {
         trapTab(e, panel.current);
@@ -1297,7 +1303,7 @@ export const TextInput: React.FC<React.InputHTMLAttributes<HTMLInputElement> & {
   ...rest
 }) => {
   const fid = useFieldId(id);
-  const input = <input id={fid} {...rest} className={clsx("field", error && "!border-danger", className)} aria-invalid={!!error || undefined} />;
+  const input = <input id={fid} spellCheck={false} autoCorrect="off" autoCapitalize="off" {...rest} className={clsx("field", error && "!border-danger", className)} aria-invalid={!!error || undefined} />;
   return label ? (
     <Field label={label} hint={hint} error={error} htmlFor={fid}>
       {input}

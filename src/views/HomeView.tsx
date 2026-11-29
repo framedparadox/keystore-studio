@@ -170,7 +170,7 @@ export const HomeView: React.FC = () => {
             <CardHeader title="Get started" />
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {[
-                { icon: FolderOpen, title: "Open a keystore", text: "PKCS#12, JKS or JCEKS — enter its password to view and edit entries.", action: () => openFiles(), testId: "welcome-open" },
+                { icon: FolderOpen, title: "Open a keystore", text: "PKCS#12, JKS, JCEKS, BKS, UBER or BCFKS: enter its password to view and edit entries.", action: () => openFiles(), testId: "welcome-open" },
                 { icon: FilePlus2, title: "Create a keystore", text: "Start empty or with a fresh key pair and self-signed certificate.", action: () => setNewKeystoreOpen(true), testId: "welcome-new" },
                 { icon: SearchCode, title: "Examine", text: "Inspect a TLS server, test a connection, or decode a certificate, CSR, key or JWT.", action: () => setTab("examine"), testId: "welcome-examine" },
                 { icon: ConvertIcon, title: "Convert", text: "PEM ↔ DER, PKCS#7, PKCS#8, OpenSSH, JWK, and JKS ↔ PKCS#12.", action: () => openConverter(null), testId: "welcome-convert" },
@@ -393,8 +393,9 @@ export const HomeView: React.FC = () => {
                 header: "Name",
                 width: "45%",
                 sortValue: (k) => k.name,
+                // Takes no width of its own, so a long path is cut short instead of pushing the other columns out of the card.
                 cell: (k) => (
-                  <div className="min-w-0">
+                  <div className="w-0 min-w-full">
                     <div className="font-medium text-ink truncate flex items-center gap-1.5">
                       {k.name} {k.dirty && <Badge tone="warning">Unsaved</Badge>} {k.sealed && <Badge>Locked</Badge>}
                     </div>

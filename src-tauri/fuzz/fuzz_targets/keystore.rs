@@ -5,6 +5,8 @@ use libfuzzer_sys::fuzz_target;
 use std::collections::HashMap;
 
 fuzz_target!(|data: &[u8]| {
+    let _ = keystore_studio_lib::container::report(data, None);
+    let _ = keystore_studio_lib::container::report(data, Some("password"));
     let empty = HashMap::new();
     let _ = keystore_studio_lib::keystore::decode(data, "fuzz", &empty);
     // Reach the individual codecs directly as well: `decode` dispatches on content sniffing, so

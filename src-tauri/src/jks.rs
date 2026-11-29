@@ -8,6 +8,7 @@
 //! - Secret keys (tag 3, JCEKS only) are a Java-serialized `SealedObjectForKeyProtector` whose
 //!   content is a serialized `SecretKeySpec`, sealed with PBEWithMD5AndTripleDES.
 
+use crate::container::{Report, Section};
 use crate::entry;
 use crate::javaser;
 use crate::model::KeystoreEntry;
@@ -263,6 +264,91 @@ pub fn decode(bytes: &[u8], password: &str, key_passwords: &std::collections::Ha
     Ok(entries)
 }
 
+/// The container's protection for [`crate::container::report`]. The structure of a JKS or JCEKS
+/// file is in the clear; the password only checks the integrity digest.
+pub(crate) fn describe(bytes: &[u8], password: Option<&str>, report: &mut Report) -> Res<()> {
+    let kind = detect(bytes).ok_or("unrecognized: not a JKS or JCEKS keystore")?;
+    if bytes.len() < 32 {
+        return Err(truncated());
+    }
+    let (body, digest) = bytes.split_at(bytes.len() - 20);
+    let mut c = Cursor::new(body);
+    c.set_position(4);
+    let version = c.read_u32::<BigEndian>().map_err(|_| truncated())?;
+    if version != 1 && version != 2 {
+        return Err(format!("unsupported: keystore version {version}"));
+    }
+    let count = c.read_u32::<BigEndian>().map_err(|_| truncated())?;
+    let mut integrity = Section::new("Integrity");
+    integrity.row("Check", "SHA-1 over the password, a fixed phrase and the file (not an HMAC; no salt, no iterations)");
+    integrity.row("Format version", version.to_string());
+    integrity.row("Entries", count.to_string());
+    if let Some(password) = password {
+        integrity.row("Verified with the password", if integrity_digest(password, body) == digest { "yes" } else { "no: wrong password, or the file was altered" });
+    }
+    report.sections.push(integrity);
+    report.finding("low", "SHA-1 integrity check", "The file's integrity rests on one unsalted, uniterated SHA-1 computation over the password and contents, so passwords can be guessed quickly.");
+    let mut section = Section::new("Entries");
+    for _ in 0..count {
+        let tag = c.read_u32::<BigEndian>().map_err(|_| truncated())?;
+        let alias = read_utf(&mut c)?;
+        c.read_i64::<BigEndian>().map_err(|_| truncated())?;
+        let read_block = |c: &mut Cursor<&[u8]>| -> Res<Vec<u8>> {
+            let len = c.read_u32::<BigEndian>().map_err(|_| truncated())? as usize;
+            if len > body.len() - (c.position() as usize).min(body.len()) {
+                return Err(truncated());
+            }
+            let mut data = vec![0u8; len];
+            c.read_exact(&mut data).map_err(|_| truncated())?;
+            Ok(data)
+        };
+        let skip_cert = |c: &mut Cursor<&[u8]>| -> Res<()> {
+            if version == 2 {
+                read_utf(c)?;
+            }
+            read_block(c).map(drop)
+        };
+        match tag {
+            1 => {
+                let protected = read_block(&mut c)?;
+                let chain = c.read_u32::<BigEndian>().map_err(|_| truncated())?;
+                for _ in 0..chain {
+                    skip_cert(&mut c)?;
+                }
+                check_der_lengths(&protected)?;
+                let description = match pbe::parse_encrypted_pkcs8(&protected) {
+                    Ok((alg, _)) if alg.oid.as_slice() == oids::JKS_KEY_PROTECTOR => {
+                        report.finding("medium", "Weak private key protection", format!("The key '{alias}' is wrapped with Sun's JKS key protector: a SHA-1 keystream with no iteration count."));
+                        "Sun JKS KeyProtector (SHA-1 keystream, no iterations)".to_string()
+                    }
+                    Ok((alg, _)) => report.protection(&alg, "A private key"),
+                    Err(err) => err,
+                };
+                section.row(format!("Private key '{alias}' ({chain} certificate{})", if chain == 1 { "" } else { "s" }), description);
+            }
+            2 => {
+                skip_cert(&mut c)?;
+                section.row(format!("Certificate '{alias}'"), "trusted certificate, stored in the clear");
+            }
+            3 if kind == Kind::Jceks => {
+                let start = c.position() as usize;
+                let mut reader = javaser::Reader::new(&body[start..])?;
+                let sealed = reader.object()?;
+                c.set_position((start + reader.position()) as u64);
+                let params = sealed.field("encodedParams").and_then(|v| v.as_bytes()).ok_or("sealed key has no parameters")?;
+                check_der_lengths(params)?;
+                let alg = pbe::AlgorithmId { oid: oids::PBE_MD5_3DES.to_vec(), params: Some(params.to_vec()) };
+                let named = sealed.field("sealAlg").and_then(|v| v.as_str()).unwrap_or("PBEWithMD5AndTripleDES").to_string();
+                let description = if named == "PBEWithMD5AndTripleDES" { report.protection(&alg, "A secret key") } else { named };
+                section.row(format!("Secret key '{alias}'"), description);
+            }
+            other => return Err(format!("unsupported: keystore entry type {other}")),
+        }
+    }
+    report.sections.push(section);
+    Ok(())
+}
+
 fn write_utf(buf: &mut Vec<u8>, s: &str) -> Res<()> {
     let b = java_utf_encode(s);
     if b.len() > u16::MAX as usize {
@@ -381,6 +467,7 @@ mod tests {
             crl_distribution_points: vec![],
             ocsp_urls: vec![],
             ca_issuer_urls: vec![],
+            extra: Default::default(),
         };
         let kp = crate::ops::generate_key_pair(&input, None).unwrap();
         let der = entry::chain_der(&kp).unwrap();

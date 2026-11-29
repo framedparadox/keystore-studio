@@ -6,7 +6,7 @@
     <title>Keystore Studio — Java keystores and certificates, in one native app</title>
     <meta
       name="description"
-      content="A native desktop workbench for Java keystores, PKCS#12 files and X.509 certificates. Open, convert, sign, audit and inspect. Local only, no telemetry, MIT licensed."
+      content="A native desktop workbench for Java keystores, PKCS#12 files and X.509 certificates. Open, convert, sign, audit and inspect. Runs locally, no telemetry, MIT licensed."
     />
     <meta name="theme-color" content="#fbfbfd" />
     <meta name="color-scheme" content="light dark" />
@@ -21,7 +21,7 @@
     <meta property="og:title" content="Keystore Studio — Java keystores and certificates, in one native app" />
     <meta
       property="og:description"
-      content="A native desktop workbench for Java keystores, PKCS#12 files and X.509 certificates. Open, convert, sign, audit and inspect. Local only, no telemetry, MIT licensed."
+      content="A native desktop workbench for Java keystores, PKCS#12 files and X.509 certificates. Open, convert, sign, audit and inspect. Runs locally, no telemetry, MIT licensed."
     />
     <meta property="og:image" content="https://keystore-studio.app/assets/img/og.png" />
     <meta property="og:image:width" content="1200" />
@@ -31,7 +31,7 @@
     <meta name="twitter:title" content="Keystore Studio — Java keystores and certificates, in one native app" />
     <meta
       name="twitter:description"
-      content="A native desktop workbench for Java keystores, PKCS#12 files and X.509 certificates. Local only, no telemetry, MIT licensed."
+      content="A native desktop workbench for Java keystores, PKCS#12 files and X.509 certificates. Runs locally, no telemetry, MIT licensed."
     />
     <meta name="twitter:image" content="https://keystore-studio.app/assets/img/og.png" />
     <script type="application/ld+json">
@@ -161,8 +161,8 @@
             </div>
             <ul class="hero-meta reveal" style="--i: 4" aria-label="At a glance">
               <li><span class="dot" aria-hidden="true"></span>Free, MIT licensed</li>
-              <li>Windows 10 and 11 x64</li>
-              <li><a class="text-link" href="downloads/">Windows, macOS and Linux</a></li>
+              <li><a class="text-link" href="downloads/">Windows and macOS downloads</a></li>
+              <li><a class="text-link" href="#new">What's coming in 1.0.1</a></li>
             </ul>
           </div>
           <div class="hero-scene-wrap reveal-scale" style="--i: 2">
@@ -180,12 +180,13 @@
             </div>
             <div class="win-body">
               <img class="shot-light" src="assets/img/shots/dashboard.png" width="1980" height="1290" decoding="async" fetchpriority="high"
-                alt="Keystore Studio dashboard: a security posture score of 77 out of 100, an expiry horizon, key age, the algorithm mix and recent files across two open keystores." />
+                alt="Keystore Studio dashboard: security posture score, expiry horizon, key ages and algorithm mix across the open keystores." />
               <img class="shot-dark" src="assets/img/shots/dashboard-dark.png" width="1980" height="1290" decoding="async" loading="lazy"
-                alt="Keystore Studio dashboard in the dark theme: security posture score, expiry horizon, key age, algorithm mix and recent files." />
+                alt="Keystore Studio dashboard in the dark theme: security posture score, expiry horizon, key ages and algorithm mix." />
             </div>
           </figure>
           <div class="hero-floor" aria-hidden="true"></div>
+          <p class="shot-note small">Screenshots show version 1.0.1, which is not yet released. The download is 1.0.0.</p>
         </div>
       </section>
 
@@ -263,7 +264,7 @@
             </div>
             <div class="compare-row" role="row">
               <span class="compare-task" role="rowheader">Check a live server</span>
-              <span class="compare-cli" role="cell"><code>openssl s_client -connect api.acme.dev:443 -showcerts</code></span>
+              <span class="compare-cli" role="cell"><code>openssl s_client -connect api.acme.example:443 -showcerts</code></span>
               <span class="compare-ks" role="cell"><svg aria-hidden="true"><use href="#i-check" /></svg>Protocol, cipher, ALPN, the full chain and a trust and hostname verdict against your OS trust store.</span>
             </div>
             <div class="compare-row" role="row">
@@ -289,7 +290,7 @@
             <header class="section-head">
               <p class="eyebrow reveal">A tour of the app</p>
               <h2 class="display-l reveal" id="tour-title" style="--i: 1">See every key.<br />Understand every field.</h2>
-              <p class="lede reveal" style="--i: 2">The real app, with demo keystores made by keytool and openssl. Scroll through the pages you will use every day.</p>
+              <p class="lede reveal" style="--i: 2">The real app, with invented demo data. Scroll through the pages you will use every day. Features marked <span class="ver">1.0.1</span> are not in the 1.0.0 download.</p>
             </header>
           </div>
 
@@ -309,8 +310,8 @@
                 <figure class="win tour-inline">
                   <div class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Keystores</span></div>
                   <div class="win-body">
-                    <img class="shot-light" src="assets/img/shots/keystores.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Keystores page with a PKCS#12 and a JKS keystore open, the navigator on the left and nine entries in the table." />
-                    <img class="shot-dark" src="assets/img/shots/keystores-dark.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Keystores page in the dark theme with two keystores open and nine entries in the table." />
+                    <img class="shot-light" src="assets/img/shots/keystores.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Keystores page: a PKCS#12 keystore with key pairs, trusted certificates, secret keys and a stored password, listed with their expiry and status." />
+                    <img class="shot-dark" src="assets/img/shots/keystores-dark.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Keystores page in the dark theme with a keystore's entries listed." />
                   </div>
                 </figure>
               </li>
@@ -318,44 +319,44 @@
                 <span class="tour-num">02</span>
                 <p class="eyebrow">Entry inspector</p>
                 <h3 class="display-s">Every field.<br />Every extension.</h3>
-                <p>Select an entry to see subject and issuer, validity, key and signature algorithms, the full chain, every extension and the keys. The same panel exports the entry, creates a CSR, installs a CA reply, renames it or adds labels.</p>
+                <p>Select an entry to see subject and issuer, validity, key and signature algorithms, the full chain, every extension and the keys. The same panel exports the entry, creates a CSR, installs a CA reply, renames it or adds labels. <span class="ver">1.0.1</span> draws the chain as a tree and verifies from the same window.</p>
                 <ul class="chips"><li>Create CSR</li><li>Install CA reply</li><li>Export</li><li>Labels</li></ul>
                 <figure class="win tour-inline">
                   <div class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Entry inspector</span></div>
-                  <div class="win-body"><img src="assets/img/shots/entry-inspector.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Entry inspector for api.acme.dev showing subject, issuer, serial number, validity and key details." /></div>
+                  <div class="win-body"><img src="assets/img/shots/entry-inspector.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Entry inspector showing a key pair's subject, validity, key, names and fingerprints." /></div>
                 </figure>
               </li>
               <li class="tour-step" data-step="2" data-title="Certificates">
                 <span class="tour-num">03</span>
                 <p class="eyebrow">Certificates</p>
                 <h3 class="display-s">Loose certificates<br />get a home.</h3>
-                <p>PEM, DER, chains and PKCS#7 bundles opened on their own get their own page, one row per certificate. Filter CAs from end-entity certificates, add them to a keystore or workspace, and export them in any format.</p>
+                <p>PEM, DER, chains and PKCS#7 bundles opened on their own get their own page. Filter them, add them to a keystore or workspace, and export them. <span class="ver">1.0.1</span> opens a bundle into a tree of leaf, intermediates and root, and verifies it.</p>
                 <ul class="chips"><li>PEM</li><li>DER</li><li>PKCS#7</li><li>JWK</li></ul>
                 <figure class="win tour-inline">
                   <div class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Certificates</span></div>
-                  <div class="win-body"><img src="assets/img/shots/certificates.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Certificates page listing a partner root CA, a leaf certificate and its issuing CA." /></div>
+                  <div class="win-body"><img src="assets/img/shots/certificates-tree.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Certificates page with one bundle opened into its chain: root, issuing CA and leaf." /></div>
                 </figure>
               </li>
               <li class="tour-step" data-step="3" data-title="Examine">
                 <span class="tour-num">04</span>
                 <p class="eyebrow">Examine</p>
                 <h3 class="display-s">Point it at a server.<br />Read the handshake.</h3>
-                <p>Inspect a live TLS server: protocol, cipher suite, ALPN, handshake time, the full chain, and a trust and hostname verdict against your operating system's trust store. The same page tests whether a port is reachable, decodes anything you paste, and compares two certificates.</p>
+                <p>Inspect a live TLS server: protocol, cipher suite, ALPN, handshake time, the full chain, and a trust and hostname verdict against your operating system's trust store. The same page tests whether a port is reachable, decodes what you paste, and compares two certificates. <span class="ver">1.0.1</span> adds TLS options, STARTTLS, endpoint expiry checks, a TLS scan and Certificate Transparency search.</p>
                 <ul class="chips"><li><span class="dot" aria-hidden="true"></span>Trusted</li><li>Connection test</li><li>Decode</li><li>Compare</li></ul>
                 <figure class="win tour-inline">
                   <div class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Examine</span></div>
-                  <div class="win-body"><img src="assets/img/shots/examine-tls.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Examine page showing a TLS 1.3 inspection of github.com with a trusted three-certificate chain." /></div>
+                  <div class="win-body"><img src="assets/img/shots/examine-tls.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Examine page showing a TLS inspection of a local demo server with its trust verdict, protocol, cipher and certificate chain." /></div>
                 </figure>
               </li>
               <li class="tour-step" data-step="4" data-title="CA &amp; Signing">
                 <span class="tour-num">05</span>
                 <p class="eyebrow">CA &amp; Signing</p>
                 <h3 class="display-s">Run your own CA.<br />Sign everything else.</h3>
-                <p>Use any CA key pair in an open keystore as a certificate authority. Sign CSRs after the request is verified and its SANs and usages are shown, issue CRLs, create and verify CMS/PKCS#7 signatures, sign and verify JWTs, sign JARs that jarsigner accepts, add RFC 3161 timestamps and generate DH parameters.</p>
+                <p>Use any CA key pair in an open keystore as a certificate authority. Sign CSRs after the request is verified and its SANs and usages are shown, issue CRLs, create and verify CMS/PKCS#7 signatures, sign and verify JWTs, sign JARs that jarsigner accepts, add RFC 3161 timestamps and generate DH parameters. <span class="ver">1.0.1</span> adds CMS encryption, cross-signing, issuance templates and more extensions.</p>
                 <ul class="chips"><li>CSR</li><li>CRL</li><li>CMS</li><li>JWT</li><li>JAR</li><li>RFC 3161</li></ul>
                 <figure class="win tour-inline">
                   <div class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">CA &amp; Signing</span></div>
-                  <div class="win-body"><img src="assets/img/shots/ca-signing.png" width="1980" height="1290" loading="lazy" decoding="async" alt="CA and Signing page: a CSR for payments.acme.dev verified and signed by Acme Root CA, with the issued certificate on the right." /></div>
+                  <div class="win-body"><img src="assets/img/shots/ca-signing.png" width="1980" height="1290" loading="lazy" decoding="async" alt="CA and Signing page: a certificate signing request verified and signed by an issuing CA, with the issued certificate beside it." /></div>
                 </figure>
               </li>
             </ol>
@@ -370,7 +371,7 @@
                       <img class="shot-dark" src="assets/img/shots/keystores-dark.png" width="1980" height="1290" loading="lazy" decoding="async" alt="" />
                     </div>
                     <div class="tour-frame" data-frame="1"><img src="assets/img/shots/entry-inspector.png" width="1980" height="1290" loading="lazy" decoding="async" alt="" /></div>
-                    <div class="tour-frame" data-frame="2"><img src="assets/img/shots/certificates.png" width="1980" height="1290" loading="lazy" decoding="async" alt="" /></div>
+                    <div class="tour-frame" data-frame="2"><img src="assets/img/shots/certificates-tree.png" width="1980" height="1290" loading="lazy" decoding="async" alt="" /></div>
                     <div class="tour-frame" data-frame="3"><img src="assets/img/shots/examine-tls.png" width="1980" height="1290" loading="lazy" decoding="async" alt="" /></div>
                     <div class="tour-frame" data-frame="4"><img src="assets/img/shots/ca-signing.png" width="1980" height="1290" loading="lazy" decoding="async" alt="" /></div>
                   </div>
@@ -413,11 +414,11 @@
             <div class="story-media">
               <figure class="win win-tilt" data-tilt>
                 <div class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Keystore Studio — Convert</span></div>
-                <div class="win-body"><img src="assets/img/shots/convert.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Convert page with tiles for certificate, private key, public key and keystore format, key plus certificate to PKCS#12, keystore to PEM, and PEM to DER." /></div>
+                <div class="win-body"><img src="assets/img/shots/convert.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Convert page with tiles for certificates, truststores, private keys, public keys, keystores, PKCS#12, PEM bundles and PEM or DER encoding." /></div>
               </figure>
               <ul class="story-facts">
-                <li><strong>Certificates</strong><span>PEM, DER, PKCS#7, PkiPath, Netscape sequence</span></li>
-                <li><strong>Private keys</strong><span>PKCS#8, encrypted PKCS#8 (AES or legacy 3DES), PKCS#1/SEC1, OpenSSH, JWK</span></li>
+                <li><strong>Certificates</strong><span>PEM, DER, PKCS#7, PkiPath; text description <span class="ver">1.0.1</span></span></li>
+                <li><strong>Private keys</strong><span>PKCS#8, encrypted PKCS#8 (AES or legacy 3DES), PKCS#1/SEC1, OpenSSH, JWK; PuTTY .ppk and PVK <span class="ver">1.0.1</span></span></li>
                 <li><strong>Public keys</strong><span>From a certificate, CSR or key to PEM, DER, PKCS#1, OpenSSH, SSH2, JWK</span></li>
                 <li><strong>Keystores</strong><span>Between all six formats, to a PEM bundle, or certificates to a truststore</span></li>
               </ul>
@@ -449,7 +450,7 @@
             <div class="story-media">
               <figure class="win win-tilt" data-tilt>
                 <div class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Keystore Studio — Security audit</span></div>
-                <div class="win-body"><img src="assets/img/shots/security-audit.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Security audit with a health score of 77, one weak key, one expired and one expiring certificate, and Rotate key and Renew actions in the findings table." /></div>
+                <div class="win-body"><img src="assets/img/shots/security-audit.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Security audit with a health score and findings for expired, expiring and weak entries, each with a Rotate key or Renew action." /></div>
               </figure>
               <ul class="audit-legend" aria-label="What the audit looks for">
                 <li><span class="dot bad" aria-hidden="true"></span>Expired</li>
@@ -483,7 +484,7 @@
             <div class="story-media">
               <figure class="win win-tilt" data-tilt>
                 <div class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Keystore Studio — Vault</span></div>
-                <div class="win-body"><img src="assets/img/shots/vault.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Vault page, unlocked, with remembered passwords for two keystores." /></div>
+                <div class="win-body"><img src="assets/img/shots/vault.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Vault page, unlocked, listing the keystores whose passwords are remembered." /></div>
               </figure>
             </div>
           </div>
@@ -504,7 +505,7 @@
                 </div>
                 <figure class="win tile-shot">
                   <div class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Terminal</span></div>
-                  <div class="win-body"><img src="assets/img/shots/terminal.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Built-in terminal running openssl x509 against a certificate, printing its subject, issuer, expiry and extensions." /></div>
+                  <div class="win-body"><img src="assets/img/shots/terminal.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Built-in terminal running keytool and openssl commands beside a keystore." /></div>
                 </figure>
               </article>
               <article class="tile tile-palette reveal" style="--i: 1">
@@ -514,13 +515,13 @@
                 </div>
                 <figure class="win tile-shot tile-shot-crop">
                   <div class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Command palette</span></div>
-                  <div class="win-body"><img src="assets/img/shots/command-palette.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Command palette listing actions such as Open, New keystore, Create PKCS#12, Save and Toggle terminal." /></div>
+                  <div class="win-body"><img src="assets/img/shots/command-palette.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Command palette listing actions, pages, keystores and entries under one search box." /></div>
                 </figure>
               </article>
               <article class="tile tile-keys reveal" style="--i: 2">
                 <div class="tile-copy">
                   <h3 class="title">Hands stay on the keys.</h3>
-                  <p>Open, save, undo and jump between all ten pages without the mouse.</p>
+                  <p>Open, save, undo and jump between pages without the mouse.</p>
                 </div>
                 <div class="keycaps" aria-hidden="true">
                   <span class="keycap keycap-mod"><span class="mod-ctrl">Ctrl</span><span class="mod-cmd">⌘</span></span>
@@ -543,6 +544,119 @@
           </div>
         </section>
       </div>
+
+      <!-- ===================================================== NEW IN 1.0.1 -->
+      <section class="section gallery" id="new" aria-labelledby="new-title">
+        <div class="container">
+          <header class="section-head">
+            <p class="eyebrow reveal">Version 1.0.1 · not yet released</p>
+            <h2 class="display-l reveal" id="new-title" style="--i: 1">Coming next:<br />servers and a toolbox.</h2>
+            <p class="lede reveal" style="--i: 2"><strong>Nothing in this section is in the 1.0.0 download.</strong> It is in the source code, which you can <a class="text-link" href="downloads/#source">build yourself</a>. 1.0.1 also fixes <a class="text-link" href="changelog/#v1.0.1-security">security issues in 1.0.0</a>.</p>
+          </header>
+          <ul class="gallery-grid">
+            <li class="gallery-item reveal" style="--i: 0">
+              <a class="win" href="assets/img/shots/certificate-verify.png" aria-label="Open the full-size screenshot: Verify a certificate">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Verify a certificate</span></span>
+                <span class="win-body"><img src="assets/img/shots/certificate-verify.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Verify tab: a certificate chain validated for a host name, with OCSP and CRL results from a local demo CA." /></span>
+              </a>
+              <h3>Verify a certificate</h3>
+              <p>Chain validation for a host name, with OCSP and CRL answers for each certificate.</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 1">
+              <a class="win" href="assets/img/shots/examine-tls-options.png" aria-label="Open the full-size screenshot: TLS options and STARTTLS">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">TLS options and STARTTLS</span></span>
+                <span class="win-body"><img src="assets/img/shots/examine-tls-options.png" width="1980" height="1290" loading="lazy" decoding="async" alt="TLS inspection options: STARTTLS, server name, address, ALPN, trust anchors and client certificate." /></span>
+              </a>
+              <h3>TLS options and STARTTLS</h3>
+              <p>Server name, address, ALPN, your own trust anchors and a client certificate for mutual TLS.</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 2">
+              <a class="win" href="assets/img/shots/examine-endpoints.png" aria-label="Open the full-size screenshot: Endpoint expiry checks">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Endpoint expiry checks</span></span>
+                <span class="win-body"><img src="assets/img/shots/examine-endpoints.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Table of saved endpoints showing valid, expiring, expired, STARTTLS and unreachable servers." /></span>
+              </a>
+              <h3>Endpoint expiry checks</h3>
+              <p>A saved list of servers, checked when you ask. Export the table as CSV.</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 0">
+              <a class="win" href="assets/img/shots/examine-tls-scan.png" aria-label="Open the full-size screenshot: TLS configuration scan">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">TLS configuration scan</span></span>
+                <span class="win-body"><img src="assets/img/shots/examine-tls-scan.png" width="1980" height="1290" loading="lazy" decoding="async" alt="TLS scan of a local legacy server with a grade and a list of findings." /></span>
+              </a>
+              <h3>TLS configuration scan</h3>
+              <p>Which protocol versions and cipher suites one server accepts, graded by the app's own rules.</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 1">
+              <a class="win" href="assets/img/shots/toolbox-match.png" aria-label="Open the full-size screenshot: Match keys">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Match keys</span></span>
+                <span class="win-body"><img src="assets/img/shots/toolbox-match.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Toolbox page comparing a certificate, a private key and a certificate request." /></span>
+              </a>
+              <h3>Match keys</h3>
+              <p>Do this certificate, private key and request belong together?</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 2">
+              <a class="win" href="assets/img/shots/toolbox-asn1.png" aria-label="Open the full-size screenshot: ASN.1 viewer">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">ASN.1 viewer</span></span>
+                <span class="win-body"><img src="assets/img/shots/toolbox-asn1.png" width="1980" height="1290" loading="lazy" decoding="async" alt="ASN.1 viewer showing the tree of a DER file with offsets, tags and object identifiers." /></span>
+              </a>
+              <h3>ASN.1 viewer</h3>
+              <p>Every value of a DER file with its offset, tag, length and object identifier.</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 0">
+              <a class="win" href="assets/img/shots/toolbox-container.png" aria-label="Open the full-size screenshot: Container report">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Container report</span></span>
+                <span class="win-body"><img src="assets/img/shots/toolbox-container.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Container report of a PKCS#12 file listing its MAC, encryption schemes and iteration counts." /></span>
+              </a>
+              <h3>Container report</h3>
+              <p>How a PKCS#12, JKS, JCEKS or BCFKS file is protected, and what is weak about it.</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 1">
+              <a class="win" href="assets/img/shots/toolbox-lint.png" aria-label="Open the full-size screenshot: Certificate checks">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Certificate checks</span></span>
+                <span class="win-body"><img src="assets/img/shots/toolbox-lint.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Certificate checks reporting findings on a weak legacy certificate." /></span>
+              </a>
+              <h3>Certificate checks</h3>
+              <p>A short list of rules that catch common mistakes before deployment.</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 2">
+              <a class="win" href="assets/img/shots/toolbox-apk.png" aria-label="Open the full-size screenshot: App signatures">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">App signatures</span></span>
+                <span class="win-body"><img src="assets/img/shots/toolbox-apk.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Verification result of an Android APK across signature schemes v1 to v3.1." /></span>
+              </a>
+              <h3>App signatures</h3>
+              <p>Verify Android APK and Windows Authenticode signatures. Verification only.</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 0">
+              <a class="win" href="assets/img/shots/ca-encrypt.png" aria-label="Open the full-size screenshot: CMS encryption">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">CMS encryption</span></span>
+                <span class="win-body"><img src="assets/img/shots/ca-encrypt.png" width="1980" height="1290" loading="lazy" decoding="async" alt="CMS encryption to an elliptic-curve recipient and an RSA recipient." /></span>
+              </a>
+              <h3>CMS encryption</h3>
+              <p>Encrypt text or a file to RSA and elliptic-curve recipients, and decrypt with a keystore key.</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 1">
+              <a class="win" href="assets/img/shots/generate-ca.png" aria-label="Open the full-size screenshot: Constrained CAs">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Constrained CAs</span></span>
+                <span class="win-body"><img src="assets/img/shots/generate-ca.png" width="1980" height="1290" loading="lazy" decoding="async" alt="Generate key pair dialog for a CA with name constraints, policies and an issuance template." /></span>
+              </a>
+              <h3>Constrained CAs</h3>
+              <p>Name constraints, certificate policies and RSA-PSS, saved as reusable templates.</p>
+            </li>
+            <li class="gallery-item reveal" style="--i: 2">
+              <a class="win" href="assets/img/shots/workspace-folder.png" aria-label="Open the full-size screenshot: Folder workspaces">
+                <span class="win-bar" aria-hidden="true"><span class="win-lights"><i></i><i></i><i></i></span><span class="win-title">Folder workspaces</span></span>
+                <span class="win-body"><img src="assets/img/shots/workspace-folder.png" width="1980" height="1290" loading="lazy" decoding="async" alt="A workspace that follows a folder, listing its keystores and certificate files." /></span>
+              </a>
+              <h3>Folder workspaces</h3>
+              <p>Point a workspace at a folder and list the keystores and certificates inside it.</p>
+            </li>
+          </ul>
+          <ul class="chips gallery-more reveal" aria-label="Also in 1.0.1">
+            <li>secp256k1, DSA, X25519</li><li>RSA-PSS signing</li><li>PuTTY .ppk</li><li>PVK</li><li>CT search</li><li>Missing intermediates</li><li>JWT with a pasted key</li><li>File sign and verify</li><li>System stores, read only</li><li>TLSA and CAA records</li><li>ML-DSA and SLH-DSA verify, experimental</li><li>kstudio command line</li>
+          </ul>
+          <p class="small gallery-foot reveal"><a class="text-link" href="changelog/#v1.0.1">All changes <span class="chev">›</span></a> · <a class="text-link" href="https://github.com/framedparadox/keystore-studio/blob/main/docs/screenshots/README.md" rel="noopener">All screenshots <span class="chev">›</span></a></p>
+        </div>
+      </section>
 
       <!-- ===================================================== FORMATS -->
       <section class="section section-tint formats" id="formats" aria-labelledby="formats-title">
@@ -613,10 +727,10 @@
                 </thead>
                 <tbody>
                   <tr><th scope="row">Keystores</th><td>PKCS#12, JKS, JCEKS, BKS, UBER, BCFKS, including stores without a password</td><td>All six formats, single-entry PKCS#12, PEM bundle, a truststore from certificates</td></tr>
-                  <tr><th scope="row">Certificates</th><td>PEM, DER, chains, PKCS#7 bundles, PkiPath, Netscape sequence</td><td>PEM, DER, full chain, PKCS#7 (PEM or DER), PkiPath, Netscape sequence</td></tr>
-                  <tr><th scope="row">Private keys</th><td>PKCS#8 (including scrypt and PBES1), PKCS#1, SEC1, DSA, OpenSSL <code>Proc-Type</code> encrypted PEM, OpenSSH, JWK</td><td>Encrypted or plain PKCS#8, PKCS#1/SEC1, OpenSSH, JWK</td></tr>
+                  <tr><th scope="row">Certificates</th><td>PEM, DER, chains, PKCS#7 bundles, PkiPath, Netscape sequence</td><td>PEM, DER, full chain, PKCS#7 (PEM or DER), PkiPath; Base-64 .cer, SPC and text <span class="ver">1.0.1</span></td></tr>
+                  <tr><th scope="row">Private keys</th><td>PKCS#8 (including scrypt and PBES1), PKCS#1, SEC1, DSA, OpenSSL <code>Proc-Type</code> encrypted PEM, OpenSSH, JWK; PuTTY .ppk and PVK <span class="ver">1.0.1</span></td><td>Encrypted or plain PKCS#8, PKCS#1/SEC1, OpenSSH, JWK; PuTTY .ppk and PVK <span class="ver">1.0.1</span></td></tr>
                   <tr><th scope="row">Public keys</th><td>From a certificate, CSR or key; SSH2 public keys</td><td>PEM, DER, PKCS#1, OpenSSH, SSH2 (RFC 4716), JWK</td></tr>
-                  <tr><th scope="row">Secret keys</th><td>Generate AES, HMAC and 3DES</td><td>Hex, JWK</td></tr>
+                  <tr><th scope="row">Secret keys</th><td>Generate AES, HMAC and 3DES; stored passwords <span class="ver">1.0.1</span></td><td>Hex, JWK</td></tr>
                   <tr><th scope="row">CSRs, CRLs, CMS, JWTs</th><td>Decode and inspect anything you paste or pick in Examine</td><td>Sign CSRs, issue v2 CRLs, sign and verify CMS and JWTs</td></tr>
                 </tbody>
               </table>
@@ -631,7 +745,7 @@
           <header class="section-head">
             <p class="eyebrow reveal">Interoperability</p>
             <h2 class="display-l reveal" id="interop-title" style="--i: 1">Proven against<br />the real tools.</h2>
-            <p class="lede reveal" style="--i: 2">Everything Keystore Studio writes is read back by <strong>keytool, jarsigner and openssl</strong> in its test suite. Keystores, CSRs, CRLs, CMS, JARs, DH parameters and exports all make the round trip.</p>
+            <p class="lede reveal" style="--i: 2">The test suite checks what Keystore Studio writes with <strong>keytool, jarsigner, openssl and ssh-keygen</strong>. Keystores, CSRs, CRLs, CMS, JARs, DH parameters and exports make the round trip.</p>
           </header>
 
           <div class="interop-grid">
@@ -664,7 +778,7 @@
               <li class="proof reveal" style="--i: 0">
                 <svg aria-hidden="true"><use href="#i-scan" /></svg>
                 <h3 class="title">Fuzzed parsers.</h3>
-                <p>Every parser is fed truncations, bit flips, forged length headers of real keystores and deep nesting, and must return an error rather than panic. Coverage-guided fuzz targets get a smoke run in CI.</p>
+                <p>Tests feed the parsers truncations, bit flips, forged length headers of real keystores and deep nesting, and expect an error rather than a panic. Coverage-guided fuzz targets cover several parsers.</p>
               </li>
               <li class="proof reveal" style="--i: 1">
                 <svg aria-hidden="true"><use href="#i-shield" /></svg>
@@ -674,7 +788,7 @@
               <li class="proof reveal" style="--i: 2">
                 <svg aria-hidden="true"><use href="#i-list-check" /></svg>
                 <h3 class="title">cargo deny in CI.</h3>
-                <p>Dependencies are checked for advisories, licences, sources and bans on every change, beside clippy and rustfmt.</p>
+                <p>The project's CI checks dependencies for advisories, licences, sources and bans, beside clippy, rustfmt and the Linux tests.</p>
               </li>
               <li class="proof reveal" style="--i: 3">
                 <svg aria-hidden="true"><use href="#i-restore" /></svg>
@@ -693,7 +807,7 @@
             <div class="privacy-lead">
               <p class="eyebrow reveal">Privacy</p>
               <h2 class="display-m privacy-title reveal" id="privacy-title" style="--i: 1">Your keys stay on your computer.</h2>
-              <p class="lede reveal" style="--i: 2">No accounts. No analytics. No advertising, crash reporting or automatic update checks. Keystore contents and passwords are held in memory and reach disk only in the files you save.</p>
+              <p class="lede reveal" style="--i: 2">No accounts. No analytics. No advertising, crash reporting or automatic update checks. Keystore passwords you don't save in the vault stay in memory, and keystore contents reach disk only in files you save or export.</p>
               <ul class="never reveal" style="--i: 3" aria-label="What Keystore Studio never does">
                 <li><svg aria-hidden="true"><use href="#i-x" /></svg>Telemetry</li>
                 <li><svg aria-hidden="true"><use href="#i-x" /></svg>Accounts</li>
@@ -709,14 +823,14 @@
               <div class="net-card reveal" style="--i: 1">
                 <div class="net-head">
                   <h3 class="title">Every network request it can make.</h3>
-                  <span class="net-count" aria-label="Four in total">4</span>
+                  <span class="net-count" aria-label="Eight kinds in total">8</span>
                 </div>
-                <p class="small">Each one happens only when you start it. That is the complete list.</p>
+                <p class="small">Each happens only when you start it. The four marked <span class="ver">1.0.1</span> do not exist in 1.0.0.</p>
                 <ol class="net-list">
                   <li>
                     <span class="net-where">Examine</span>
                     <strong>Inspect a TLS server</strong>
-                    <p>Connects to the host and port you enter, the same way a browser or <code>openssl s_client</code> would.</p>
+                    <p>Connects to the host and port you enter, as a browser or <code>openssl s_client</code> would. 1.0.1 can send STARTTLS commands first, and a client certificate you choose when the server asks.</p>
                   </li>
                   <li>
                     <span class="net-where">Examine</span>
@@ -724,14 +838,34 @@
                     <p>Checks whether a server port can be reached from this machine, and says why not when it cannot.</p>
                   </li>
                   <li>
-                    <span class="net-where">Settings → Signing</span>
-                    <strong>Request a trusted timestamp</strong>
-                    <p>When you turn timestamps on, a hash of what you signed goes to the timestamp authority you chose, with the app name and version as the user agent. Your content and keys are not sent.</p>
+                    <span class="net-where">Examine</span>
+                    <strong>Check saved endpoints <span class="ver">1.0.1</span></strong>
+                    <p>Contacts each server on your list, when you press the button. No schedule, no client certificate.</p>
+                  </li>
+                  <li>
+                    <span class="net-where">Examine</span>
+                    <strong>Scan a TLS configuration <span class="ver">1.0.1</span></strong>
+                    <p>Many connections, one at a time, to the single server you enter.</p>
+                  </li>
+                  <li>
+                    <span class="net-where">Examine · Verify</span>
+                    <strong>Fetch missing intermediates <span class="ver">1.0.1</span></strong>
+                    <p>Downloads from the CA addresses written in the certificates, listed before you confirm.</p>
+                  </li>
+                  <li>
+                    <span class="net-where">Examine</span>
+                    <strong>Search Certificate Transparency <span class="ver">1.0.1</span></strong>
+                    <p>Sends the domain to crt.sh, a third-party service. Off until you allow it.</p>
                   </li>
                   <li>
                     <span class="net-where">Certificate chain</span>
                     <strong>Check revocation online</strong>
-                    <p>When you ask, the app queries the certificate's OCSP responder or downloads its CRL, which tells that CA the certificate is being checked.</p>
+                    <p>Asks the certificate's OCSP responder or downloads its CRL, which tells that CA the certificate is being checked.</p>
+                  </li>
+                  <li>
+                    <span class="net-where">Settings → Signing</span>
+                    <strong>Request a trusted timestamp</strong>
+                    <p>When timestamps are on, a hash of what you signed goes to the authority you chose, with the app name and version. Your content and keys are not sent.</p>
                   </li>
                 </ol>
                 <p class="net-foot small"><svg aria-hidden="true"><use href="#i-terminal" /></svg>Commands you run in the built-in terminal run with your permissions; what they send is up to the command.</p>
@@ -739,7 +873,7 @@
 
               <div class="data-card reveal" style="--i: 2">
                 <h3 class="title">What it keeps, and where.</h3>
-                <p class="small">Settings, workspaces, labels, recent and open file paths, public certificates on the Certificates page, the vault (encrypted) and a record of certificates you issue as a CA. No key material.</p>
+                <p class="small">Settings, workspaces, labels, recent and open file paths, public certificates on the Certificates page, the vault (encrypted) and a record of certificates you issue as a CA. <span class="ver">1.0.1</span> adds issuance templates, saved endpoints and the crt.sh permission. No unencrypted keys or passwords.</p>
                 <dl class="paths">
                   <div class="path-row">
                     <dt>Windows</dt>
@@ -781,11 +915,11 @@
             <li class="more-tile reveal" style="--i: 1"><svg aria-hidden="true"><use href="#i-plug" /></svg><h3>Compatibility profile</h3><p>PKCS#12 with 3DES and a SHA-1 MAC for Java 8 and Windows 7.</p></li>
             <li class="more-tile reveal" style="--i: 2"><svg aria-hidden="true"><use href="#i-list-check" /></svg><h3>Tools detection</h3><p>Finds java, keytool, jarsigner, OpenSSL and more, with install commands.</p></li>
             <li class="more-tile reveal" style="--i: 3"><svg aria-hidden="true"><use href="#i-lock" /></svg><h3>Locked key pairs</h3><p>Key pairs open locked until you give their key password.</p></li>
-            <li class="more-tile reveal" style="--i: 0"><svg aria-hidden="true"><use href="#i-key" /></svg><h3>Key generation</h3><p>RSA 2048–4096, ECDSA P-256/384/521 and Ed25519.</p></li>
+            <li class="more-tile reveal" style="--i: 0"><svg aria-hidden="true"><use href="#i-key" /></svg><h3>Key generation</h3><p>RSA 2048–4096, ECDSA P-256/384/521 and Ed25519. <span class="ver">1.0.1</span> adds secp256k1, DSA and X25519.</p></li>
             <li class="more-tile reveal" style="--i: 1"><svg aria-hidden="true"><use href="#i-hash" /></svg><h3>Secret keys</h3><p>Generate AES, HMAC and 3DES keys; export as hex or JWK.</p></li>
             <li class="more-tile reveal" style="--i: 2"><svg aria-hidden="true"><use href="#i-reply" /></svg><h3>CA replies</h3><p>Generate a CSR, then install the reply into its key pair.</p></li>
             <li class="more-tile reveal" style="--i: 3"><svg aria-hidden="true"><use href="#i-compare" /></svg><h3>Compare certificates</h3><p>Two certificates, side by side, in Examine.</p></li>
-            <li class="more-tile reveal" style="--i: 0"><svg aria-hidden="true"><use href="#i-scan" /></svg><h3>Decode anything</h3><p>Paste a certificate, CSR, CRL, key, PKCS#7, JWT or keystore.</p></li>
+            <li class="more-tile reveal" style="--i: 0"><svg aria-hidden="true"><use href="#i-scan" /></svg><h3>Decode</h3><p>Paste or pick a certificate, CSR, CRL, key, PKCS#7, JWT or keystore.</p></li>
             <li class="more-tile reveal" style="--i: 1"><svg aria-hidden="true"><use href="#i-spark" /></svg><h3>DH parameters</h3><p>RFC 7919 groups or freshly generated safe primes.</p></li>
             <li class="more-tile reveal" style="--i: 2"><svg aria-hidden="true"><use href="#i-clock" /></svg><h3>RFC 3161 timestamps</h3><p>On CMS and JAR signatures, from the TSA you choose.</p></li>
             <li class="more-tile reveal" style="--i: 3"><svg aria-hidden="true"><use href="#i-terminal" /></svg><h3>Test-NetConnection</h3><p>Built into the terminal on every platform.</p></li>
@@ -835,6 +969,7 @@
           <header class="section-head">
             <p class="eyebrow reveal">Tech specs</p>
             <h2 class="display-l reveal" id="specs-title" style="--i: 1">Keystore Studio 1.0.0</h2>
+            <p class="lede reveal" style="--i: 2">The released version. What <span class="ver">1.0.1</span> adds is marked.</p>
           </header>
 
           <div class="platforms">
@@ -874,14 +1009,14 @@
             <div class="spec reveal"><dt>App shell</dt><dd>Tauri v2, with every command run off the UI thread</dd></div>
             <div class="spec reveal"><dt>Interface</dt><dd>React and TypeScript, in the system webview. Needs a Safari 16.4-level engine.</dd></div>
             <div class="spec reveal"><dt>Keystore formats</dt><dd>PKCS#12, JKS, JCEKS, BKS, UBER, BCFKS</dd></div>
-            <div class="spec reveal"><dt>Key pairs</dt><dd>RSA 2048–4096, ECDSA P-256, P-384, P-521, Ed25519</dd></div>
+            <div class="spec reveal"><dt>Key pairs</dt><dd>RSA 2048–4096, ECDSA P-256, P-384, P-521, Ed25519; secp256k1, DSA and X25519 <span class="ver">1.0.1</span></dd></div>
             <div class="spec reveal"><dt>Secret keys</dt><dd>AES, HMAC, 3DES</dd></div>
-            <div class="spec reveal"><dt>Signing</dt><dd>CSRs, v2 CRLs, CMS/PKCS#7 (attached and detached), JWT (RS, ES, EdDSA, HS), JAR, RFC 3161 timestamps</dd></div>
+            <div class="spec reveal"><dt>Signing</dt><dd>CSRs, v2 CRLs, CMS/PKCS#7 (attached and detached), JWT (RS, ES, EdDSA, HS), JAR, RFC 3161 timestamps; RSA-PSS, PS tokens, detached file signatures <span class="ver">1.0.1</span></dd></div>
             <div class="spec reveal"><dt>Vault</dt><dd>Argon2id key derivation, AES-256-GCM per secret, auto-lock</dd></div>
-            <div class="spec reveal"><dt>Network</dt><dd>Only TLS inspection, connection tests, timestamp requests and revocation checks you start</dd></div>
+            <div class="spec reveal"><dt>Network</dt><dd>Only what you start: TLS inspection, connection tests, revocation checks and timestamps; endpoint checks, TLS scans, intermediate downloads and CT search <span class="ver">1.0.1</span></dd></div>
             <div class="spec reveal"><dt>Terminal shell</dt><dd><code>cmd.exe</code> on Windows, <code>/bin/sh</code> elsewhere</dd></div>
             <div class="spec reveal"><dt>Data folder</dt><dd class="spec-paths"><span><b>Windows</b> <code>%APPDATA%\keystore-studio</code></span><span><b>macOS</b> <code>~/Library/<wbr />Application Support/<wbr />keystore-studio</code></span><span><b>Linux</b> <code>~/.local/share/<wbr />keystore-studio</code></span><span>Override with <code>KEYSTORE_STUDIO_DATA_DIR</code></span></dd></div>
-            <div class="spec reveal"><dt>Hardening</dt><dd>Strict CSP, fuzzed parsers, <code>cargo deny</code> and clippy in CI</dd></div>
+            <div class="spec reveal"><dt>Hardening</dt><dd>Strict CSP, parsers tested with malformed input, <code>cargo deny</code> and clippy in CI</dd></div>
             <div class="spec reveal"><dt>Build from source</dt><dd>Node 22, pnpm 9, stable Rust and the Tauri system dependencies</dd></div>
           </dl>
         </div>
@@ -902,7 +1037,7 @@
             </details>
             <details class="qa reveal">
               <summary><span>Where are the installers?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
-              <div class="qa-body"><p>Windows (x64) and Apple silicon Mac installers are on the <a class="text-link" href="downloads/">downloads page</a>. For Linux and Intel Macs, clone the repository, run <code>pnpm install</code> and <code>pnpm tauri build</code>. You need Node 22, pnpm 9, stable Rust and the Tauri system dependencies for your OS.</p></div>
+              <div class="qa-body"><p>Windows (x64) and Apple silicon Mac installers are on the <a class="text-link" href="downloads/">downloads page</a>. The Mac build is not notarized; the downloads page shows how to open it. For Linux and Intel Macs, clone the repository, run <code>pnpm install</code> and <code>pnpm tauri build</code>. You need Node 22, pnpm 9, stable Rust and the Tauri system dependencies for your OS.</p></div>
             </details>
             <details class="qa reveal">
               <summary><span>Do I need Java, keytool or OpenSSL installed?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
@@ -910,31 +1045,43 @@
             </details>
             <details class="qa reveal">
               <summary><span>Does it send my keys or passwords anywhere?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
-              <div class="qa-body"><p>No. There is no telemetry, analytics, crash reporting or update check. The only network traffic is a TLS inspection or connection test you start in Examine, timestamp requests when you turn them on, which send a hash, never your content or keys, and an OCSP or CRL revocation check when you ask for one. <a class="text-link" href="#privacy">See the full list</a>.</p></div>
+              <div class="qa-body"><p>No private key or password is sent, and there is no telemetry, analytics, crash reporting or update check. The app contacts the network only for actions you start. In 1.0.1 a client certificate and proof of its key are sent only if you choose one for a TLS inspection. <a class="text-link" href="#privacy">See the full list</a>.</p></div>
             </details>
             <details class="qa reveal">
               <summary><span>Where is my data stored?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
-              <div class="qa-body"><p>Keystore contents and passwords live in memory and reach disk only in the keystore files you save. Session state (open keystore paths, workspaces, labels, recent files, settings) and the encrypted vault are kept in <code>%APPDATA%\keystore-studio</code> on Windows, <code>~/Library/Application Support/keystore-studio</code> on macOS and <code>~/.local/share/keystore-studio</code> on Linux. Set <code>KEYSTORE_STUDIO_DATA_DIR</code> to use another folder.</p></div>
+              <div class="qa-body"><p>Keystore contents reach disk only in files you save or export, and passwords you don't save in the vault stay in memory. Session state (open keystore paths, workspaces, labels, recent files, settings) and the encrypted vault are kept in <code>%APPDATA%\keystore-studio</code> on Windows, <code>~/Library/Application Support/keystore-studio</code> on macOS and <code>~/.local/share/keystore-studio</code> on Linux. Set <code>KEYSTORE_STUDIO_DATA_DIR</code> to use another folder.</p></div>
             </details>
             <details class="qa reveal">
               <summary><span>Can it use smart cards or HSMs through PKCS#11?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
               <div class="qa-body"><p>No. Keys on a hardware token cannot be exported, so signing has to happen on the device through a vendor library. That does not fit the "a keystore is a file" model the app is built on.</p></div>
             </details>
             <details class="qa reveal">
+              <summary><span>Is 1.0.1 out?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
+              <div class="qa-body"><p>Not yet, and no date is set. The downloads are 1.0.0. The 1.0.1 source can be <a class="text-link" href="downloads/#source">built yourself</a>; the <a class="text-link" href="changelog/#v1.0.1">changelog</a> lists what it adds and fixes.</p></div>
+            </details>
+            <details class="qa reveal">
+              <summary><span>Is 1.0.0 safe to rely on?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
+              <div class="qa-body"><p>1.0.0 has known security issues, fixed only in the 1.0.1 source: revocation answers over OCSP can be forged or replayed, TLS inspection can call a server trusted without proof of its key, and a test bridge is active if the <code>KEYSTORE_STUDIO_E2E</code> environment variable is set. Check revocation and server trust with another tool, and keep that variable unset. <a class="text-link" href="changelog/#v1.0.1-security">Details</a>.</p></div>
+            </details>
+            <details class="qa reveal">
               <summary><span>Can it open PuTTY .ppk keys?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
-              <div class="qa-body"><p>Not yet. Convert them first with <code>puttygen key.ppk -O private-openssh</code>, then open the OpenSSH key.</p></div>
+              <div class="qa-body"><p>Not in 1.0.0: convert them with <code>puttygen key.ppk -O private-openssh</code> first. 1.0.1 reads and writes .ppk versions 2 and 3.</p></div>
             </details>
             <details class="qa reveal">
               <summary><span>What about post-quantum, DSA, Ed448 and RSA-PSS keys?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
-              <div class="qa-body"><p>Post-quantum keys written by newer JDKs (ML-DSA, ML-KEM, SLH-DSA), and DSA, Ed448 and RSA-PSS keys, load and save losslessly but cannot be used for signing. DSA and RSA-PSS signatures on certificates, CSRs and CRLs are verified.</p></div>
+              <div class="qa-body"><p>In 1.0.0 they load and save unchanged but cannot sign. 1.0.1 signs with DSA and RSA-PSS and verifies ML-DSA and SLH-DSA signatures (experimental). It does not generate or sign with post-quantum or Ed448 keys.</p></div>
+            </details>
+            <details class="qa reveal">
+              <summary><span>Is there a command line tool?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
+              <div class="qa-body"><p>1.0.1 adds <code>kstudio</code>, which inspects, converts and checks expiry. It is built from source and is not part of the installers.</p></div>
             </details>
             <details class="qa reveal">
               <summary><span>Will the files it writes work with older Java?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
               <div class="qa-body"><p>PKCS#12 files are written with the classic MAC for maximum compatibility, and an optional compatibility profile (3DES, SHA-1 MAC) targets Java 8 and Windows 7. PBMAC1 (RFC 9579) is read and can be written when you want it.</p></div>
             </details>
             <details class="qa reveal">
-              <summary><span>Are there Bouncy Castle or timestamp edge cases?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
-              <div class="qa-body"><p>A few. BCFKS stores protected with HMAC-SHA3-512 are refused, PBE-key entries are listed as not shown, and a signature-protected BCFKS store is saved back with a password MAC. UBER store version 0 is not read. Timestamp tokens are bound to the signature they cover, but the timestamp authority's own chain is not validated in the app; <code>openssl ts -verify</code> and <code>jarsigner -verify</code> do that.</p></div>
+              <summary><span>Are there Bouncy Castle edge cases?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
+              <div class="qa-body"><p>A few. BCFKS stores protected with HMAC-SHA3-512 are refused, PBE-key entries are listed as not shown, and a signature-protected BCFKS store is saved back with a password MAC. UBER store version 0 is not read.</p></div>
             </details>
             <details class="qa reveal">
               <summary><span>What if I forget my vault master key?</span><svg class="qa-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></summary>
@@ -962,7 +1109,7 @@
             </a>
           </div>
           <p class="cta-meta small reveal" style="--i: 4">
-            Version 1.0.0 · <a class="text-link" href="downloads/">Windows, macOS and Linux <span class="chev">›</span></a>
+            Version 1.0.0 · <a class="text-link" href="downloads/">Windows and macOS downloads, Linux from source <span class="chev">›</span></a>
           </p>
         </div>
       </section>
@@ -1018,7 +1165,7 @@
           </div>
         </div>
         <div class="footer-bottom">
-          <span>© <span data-year>2026</span> Keystore Studio contributors. Released under the MIT License.</span>
+          <span>© <span data-year>2026</span> <a href="https://ajaykontham.com/" rel="noopener">Ajay Kontham</a>. Released under the MIT License.</span>
           <span>Java is a trademark of Oracle. OpenSSL is a trademark of the OpenSSL Software Foundation. Keystore Studio is not affiliated with either.</span>
         </div>
       </div>

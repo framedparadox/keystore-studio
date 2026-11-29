@@ -101,7 +101,7 @@ const hexOnly = (s?: string | null) => (s ?? "").replace(/^keyid:/i, "").replace
 /**
  * True when `issuer` plausibly issued `cert`: its subject is the certificate's issuer and, when
  * both carry key identifiers, the authority key ID matches the issuer's subject key ID. The
- * signature itself is checked by the engine (Verify), not here.
+ * signature is not checked here: use `useIssuerPath` (lib/issuers.ts) before relying on a link.
  */
 export function isIssuerOf(issuer: CertificateInfo, cert: CertificateInfo): boolean {
   if (issuer.sha256_fingerprint === cert.sha256_fingerprint) return false;
@@ -127,6 +127,23 @@ export function issuerChain(leaf: CertificateInfo, pool: CertificateInfo[]): Cer
     current = next;
   }
   return chain;
+}
+
+/** Every certificate in `pool` that could be above `leaf`, by name: what the engine then checks. */
+export function candidateIssuers(leaf: CertificateInfo, pool: CertificateInfo[]): CertificateInfo[] {
+  const seen = new Set([leaf.sha256_fingerprint]);
+  const found: CertificateInfo[] = [];
+  const queue = [leaf];
+  for (let i = 0; i < queue.length && found.length < 64; i++) {
+    for (const c of pool) {
+      if (!seen.has(c.sha256_fingerprint) && c.subject === queue[i].issuer) {
+        seen.add(c.sha256_fingerprint);
+        found.push(c);
+        queue.push(c);
+      }
+    }
+  }
+  return found;
 }
 
 /** One row of the Certificates table: a certificate, its depth under its file's leaf, and its group. */

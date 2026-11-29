@@ -1186,7 +1186,7 @@
       H: 520,
       ox: 380,
       oy: 268,
-      label: "Local only: everything stays on your machine. The network is used only for TLS inspection, connection tests, revocation checks and RFC 3161 timestamps that you start.",
+      label: "Everything stays on your machine. The network is used only for actions you start, such as TLS inspection, connection tests, revocation checks and timestamps.",
     });
     const world = group(S.cam, "iso-local");
     const PL = 240;

@@ -273,7 +273,7 @@ export const ToolsPanel: React.FC = () => {
       <div className="flex flex-col @xl:flex-row @xl:items-start @xl:justify-between gap-3">
         <CardHeader
           title="Command-line tools"
-          subtitle="Optional. The engine is self-contained; the terminal, the command hints and the Bouncy Castle keytool commands use these when they are installed."
+          subtitle="Optional: the engine is self-contained. The terminal and the command hints run these tools by name from PATH. A location chosen here, or one found off PATH, applies to this check and to Try in terminal."
           icon={Wrench}
           className="!mb-0"
         />

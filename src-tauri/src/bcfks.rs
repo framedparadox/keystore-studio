@@ -22,6 +22,7 @@
 //! from a file Bouncy Castle wrote, written again with the salts, nonces and dates it had, comes
 //! out identical, encryption and MAC included.
 
+use crate::container::{Report, Section};
 use crate::entry;
 use crate::keys;
 use crate::model::KeystoreEntry;
@@ -628,6 +629,88 @@ pub fn decode(bytes: &[u8], password: &str, key_passwords: &HashMap<String, Stri
 // ---------------------------------------------------------------------------------------------
 // Writing
 // ---------------------------------------------------------------------------------------------
+
+/// The container's protection for [`crate::container::report`].
+pub(crate) fn describe(bytes: &[u8], password: Option<&str>, report: &mut Report) -> Res<()> {
+    check_der_lengths(bytes)?;
+    let (store_elem, integrity_der) = split_outer(bytes)?;
+    let mut integrity = Section::new("Integrity");
+    match parse_integrity(&integrity_der)? {
+        Integrity::Mac { mac_alg, kdf, .. } => {
+            let mac = HashAlg::from_hmac_oid(&mac_alg.oid)
+                .map(|h| h.hmac_name().to_string())
+                .unwrap_or_else(|| if mac_alg.oid == oids::HMAC_SHA3_512 { "HMAC-SHA3-512".into() } else { oids::oid_str(&mac_alg.oid) });
+            integrity.row("MAC", mac);
+            let kdf = Kdf::parse(&kdf)?;
+            integrity.row("Key derivation", kdf.describe());
+            if let Kdf::Pbkdf2 { iterations, .. } = kdf {
+                report.iterations(iterations, "The integrity MAC");
+            }
+        }
+        Integrity::Signature { sig_alg, certs, .. } => {
+            integrity.row("Signature", oids::signature_algorithm_name(&sig_alg.oid));
+            integrity.row("Signer certificates in the file", certs.len().to_string());
+        }
+    }
+    let parts = yasna::parse_ber(&store_elem, |r| r.collect_sequence_of(|r| r.read_der())).map_err(malformed("store"))?;
+    let mut contents = Section::new("Store contents");
+    let encrypted = parts.len() == 2 && parts[0].first() == Some(&0x30);
+    if encrypted {
+        let alg = pbe::parse_algorithm_id(&parts[0])?;
+        contents.row("Encryption", report.protection(&alg, "The store"));
+    } else {
+        contents.row("Encryption", "none (aliases and certificates are readable; keys are encrypted one by one)");
+    }
+    // Reading checks the integrity and opens the store data; without a password only a store in
+    // the clear can be listed.
+    let store = match password {
+        Some(password) => match read(bytes, password) {
+            Ok(opened) => {
+                integrity.row("Verified with the password", "yes");
+                Some(opened.store)
+            }
+            Err(err) => {
+                integrity.row("Verified with the password", format!("no: {err}"));
+                None
+            }
+        },
+        None if !encrypted => Some(parse_store_data(&store_elem)?),
+        None => None,
+    };
+    report.sections.push(integrity);
+    let Some(store) = store else {
+        contents.row("Entries", "encrypted; give the password to list them");
+        report.sections.push(contents);
+        return Ok(());
+    };
+    contents.row("Entries", store.objects.len().to_string());
+    report.sections.push(contents);
+    let mut section = Section::new("Entries");
+    for o in &store.objects {
+        check_der_lengths(&o.data)?;
+        let (kind, description) = match o.kind {
+            CERTIFICATE => ("Certificate", "trusted certificate".to_string()),
+            PRIVATE_KEY | PROTECTED_PRIVATE_KEY => {
+                let description = match parse_private_key_data(&o.data).and_then(|(info, _)| check_der_lengths(&info).and_then(|()| parse_sealed(&info))) {
+                    Ok((alg, _)) => report.protection(&alg, "A private key"),
+                    Err(err) => err,
+                };
+                ("Private key", description)
+            }
+            SECRET_KEY | PROTECTED_SECRET_KEY => {
+                let description = match parse_sealed(&o.data) {
+                    Ok((alg, _)) => report.protection(&alg, "A secret key"),
+                    Err(err) => err,
+                };
+                ("Secret key", description)
+            }
+            other => ("Entry", format!("type {other}")),
+        };
+        section.row(format!("{kind} '{}'", o.alias), description);
+    }
+    report.sections.push(section);
+    Ok(())
+}
 
 fn hmac_sha512_alg() -> AlgorithmId {
     AlgorithmId { oid: oids::HMAC_SHA512.to_vec(), params: Some(vec![0x05, 0x00]) }

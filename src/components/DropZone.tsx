@@ -69,6 +69,6 @@ export const DropZone: React.FC<{ onClick: () => void; className?: string }> = (
     <p className="text-[14px] font-semibold text-ink">
       <span className="text-brand">Click to open</span> or drop files anywhere
     </p>
-    <p className="text-[12px] text-faint mt-1 max-w-xs">.p12 .pfx .jks .jceks .pem .crt .cer .der .csr .crl .key .p7b .jar</p>
+    <p className="text-[12px] text-faint mt-1 max-w-xs">.p12 .pfx .jks .jceks .bks .uber .bcfks .pem .crt .cer .der .csr .crl .key .p7b .jar</p>
   </div>
 );

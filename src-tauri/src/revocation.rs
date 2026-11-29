@@ -82,6 +82,7 @@ fn status_of(cert: &[u8], issuer: &[u8], fetch: &Fetchers, now: i64) -> Status {
         match (fetch.ocsp)(url, cert, issuer) {
             Ok(r) if !r.signature_valid => why.push(format!("the OCSP response from {url} is not signed by the issuer ({})", r.signature_warning.unwrap_or_default())),
             Ok(r) if r.status == "good" => return Status::Good,
+            Ok(OcspInfo { freshness_warning: Some(w), status, .. }) if status != "revoked" => why.push(format!("the OCSP response from {url} is not current ({w})")),
             Ok(r) if r.status == "revoked" => {
                 let when = r.revocation_time.map(|t| format!(" on {t}")).unwrap_or_default();
                 let reason = r.revocation_reason.map(|t| format!(" ({t})")).unwrap_or_default();
@@ -124,14 +125,21 @@ pub fn check_each(cert: &[u8], issuer: &[u8], methods: &[&str], fetch: &Fetchers
     if methods.contains(&"ocsp") {
         for url in &info.ocsp_urls {
             let r = match (fetch.ocsp)(url, cert, issuer) {
-                Ok(r) if !r.signature_valid => MethodResult { method: "ocsp", url: url.clone(), status: "unknown", detail: Some(format!("the response is not signed by the issuer ({})", r.signature_warning.unwrap_or_default())) },
+                Ok(r) if !r.signature_valid => MethodResult {
+                    method: "ocsp",
+                    url: url.clone(),
+                    status: "unknown",
+                    detail: Some(format!("the response is not signed by the issuer ({})", r.signature_warning.unwrap_or_default())),
+                },
                 Ok(r) if r.status == "good" => MethodResult { method: "ocsp", url: url.clone(), status: "good", detail: None },
                 Ok(r) if r.status == "revoked" => {
                     let when = r.revocation_time.map(|t| format!("on {t}")).unwrap_or_default();
                     let reason = r.revocation_reason.map(|t| format!(" ({t})")).unwrap_or_default();
                     MethodResult { method: "ocsp", url: url.clone(), status: "revoked", detail: Some(format!("{when}{reason}").trim().to_string()).filter(|d| !d.is_empty()) }
                 }
-                Ok(_) => MethodResult { method: "ocsp", url: url.clone(), status: "unknown", detail: Some("the responder does not know this certificate".into()) },
+                Ok(r) => {
+                    MethodResult { method: "ocsp", url: url.clone(), status: "unknown", detail: Some(r.freshness_warning.unwrap_or_else(|| "the responder does not know this certificate".into())) }
+                }
                 Err(err) => MethodResult { method: "ocsp", url: url.clone(), status: "unknown", detail: Some(err) },
             };
             out.push(r);
@@ -256,6 +264,7 @@ mod tests {
                 revocation_reason: (status == "revoked").then(|| "keyCompromise".into()),
                 signature_valid: signed,
                 signature_warning: (!signed).then(|| "bad signature".into()),
+                freshness_warning: None,
                 url: url.into(),
             })
         }

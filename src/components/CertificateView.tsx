@@ -1,12 +1,17 @@
+import { useChainLinks } from "../lib/issuers";
 import React, { useState } from "react";
 import clsx from "clsx";
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Network, ShieldCheck, ShieldAlert, ShieldX } from "lucide-react";
-import type { CertificateInfo, OcspInfo, RevocationMethodResult } from "../types/crypto";
-import { api, errorMessage } from "../lib/api";
-import { CERTIFICATE_ROLE_LABEL, certificateRole, cnOf } from "../lib/keystore";
+import type { CertificateInfo, OcspInfo, RevocationMethodResult, SctInfo } from "../types/crypto";
+import { api, errorMessage, isDesktop } from "../lib/api";
+import { LintSection } from "./LintReport";
+import { recordRevocation, recordRevokedProblems } from "../lib/revoked";
+import { TemplateFromCertificateButton } from "./Templates";
+import { claimsSelfSigned, CERTIFICATE_ROLE_LABEL, certificateRole, cnOf, isPostQuantum, keySizeLabel } from "../lib/keystore";
 import { CERTIFICATE_ROLE_VIEW } from "./certificate-icons";
 import { extensionItems, LIST_OIDS, NAME_OIDS } from "../lib/certificates";
 import { Alert, Badge, Button, Checkbox, CodeBlock, CopyButton, Segmented, Spinner, TextInput } from "./ui";
+import { ChainRepairPanel } from "./ChainRepair";
 
 export const ValidityBadge: React.FC<{ cert: CertificateInfo }> = ({ cert }) => {
   const now = Date.now() / 1000;
@@ -45,6 +50,18 @@ const CnRow: React.FC<{ label: string; dn: string }> = ({ label, dn }) => {
 /** Field table for one certificate. */
 export const CertificateDetails: React.FC<{ cert: CertificateInfo; showPem?: boolean }> = ({ cert, showPem }) => (
   <div className="space-y-3">
+    {!!cert.key_weaknesses?.length && (
+      <Alert tone="danger" title="This public key can be broken" testId="cert-weak-key">
+        {cert.key_weaknesses.map((w) => (
+          <p key={w}>{w}</p>
+        ))}
+      </Alert>
+    )}
+    {(isPostQuantum(cert.public_key_algorithm) || /^(ML-DSA|SLH-DSA)-/.test(cert.signature_algorithm)) && (
+      <Alert tone="info" title="Post-quantum certificate (experimental support)" testId="cert-pqc">
+        ML-DSA and SLH-DSA signatures are verified with libraries that have not been independently audited. Nothing is signed or generated with these algorithms.
+      </Alert>
+    )}
     <table className="w-full border border-line rounded-card overflow-hidden border-separate border-spacing-0">
       <tbody>
         <Row label="Subject" value={cert.subject} copy={cert.subject} mono />
@@ -61,11 +78,11 @@ export const CertificateDetails: React.FC<{ cert: CertificateInfo; showPem?: boo
             </span>
           }
         />
-        <Row label="Public key" value={`${cert.public_key_algorithm}${cert.key_size ? ` ${cert.key_size}-bit` : ""}${cert.curve && cert.public_key_algorithm === "ECDSA" ? ` (${cert.curve})` : ""}`} />
+        <Row label="Public key" value={`${cert.public_key_algorithm}${cert.key_size ? ` ${keySizeLabel(cert.public_key_algorithm, cert.key_size)}` : ""}${cert.curve && cert.public_key_algorithm === "ECDSA" ? ` (${cert.curve})` : ""}`} />
         <Row label="Signature" value={cert.signature_algorithm} />
         <Row label="Version" value={`v${cert.version}`} />
         <Row label="Basic constraints" value={cert.is_ca ? `CA${cert.path_len != null ? `, path length ${cert.path_len}` : ""}` : "End entity"} />
-        <Row label="Self-signed" value={cert.self_signed ? "Yes" : "No"} />
+        <Row label="Self-signed" value={cert.self_signed ? "Yes" : cert.self_signature_unverified ? "Yes (signature not verified: unsupported algorithm)" : "No"} />
         <Row label="Subject alt. names" value={cert.sans.join(", ")} copy={cert.sans.join(", ")} mono />
         <Row label="Key usage" value={cert.key_usage.join(", ")} />
         <Row label="Extended key usage" value={cert.extended_key_usage.join(", ")} />
@@ -76,6 +93,8 @@ export const CertificateDetails: React.FC<{ cert: CertificateInfo; showPem?: boo
         <Row label="SHA-1" value={cert.sha1_fingerprint} copy={cert.sha1_fingerprint} mono />
       </tbody>
     </table>
+    {isDesktop() && <LintSection key={cert.sha256_fingerprint} pem={cert.pem} />}
+    <TemplateFromCertificateButton pem={cert.pem} />
     {showPem && <CodeBlock label="PEM" value={cert.pem} maxHeight={200} />}
   </div>
 );
@@ -136,6 +155,29 @@ const ExtensionValue: React.FC<{ oid: string; value: string }> = ({ oid, value }
   return <div className="font-mono text-[11.5px] text-ink-2 break-all select-text">{value}</div>;
 };
 
+/** Certificate Transparency timestamps, one block per log. */
+export const SctList: React.FC<{ scts: SctInfo[] }> = ({ scts }) => (
+  <ol className="space-y-2.5" data-testid="sct-list">
+    {scts.map((s, i) => (
+      <li key={i} className="rounded-control border border-line bg-surface-2 px-3 py-2 text-[12px] space-y-0.5 select-text" data-testid="sct-item">
+        <p className="font-semibold text-ink">
+          v{s.version} · {s.timestamp}
+        </p>
+        <p className="text-faint">Log ID</p>
+        <p className="font-mono text-[11px] break-all text-ink-2">{s.log_id_base64}</p>
+        <p className="font-mono text-[11px] break-all text-ink-2">{s.log_id}</p>
+        <details>
+          <summary className="cursor-pointer text-brand">
+            {s.signature_algorithm} signature (not verified){s.extensions ? ", with extensions" : ""}
+          </summary>
+          <p className="font-mono text-[11px] break-all text-ink-2 mt-1">{s.signature}</p>
+          {s.extensions && <p className="font-mono text-[11px] break-all text-ink-2 mt-1">Extensions: {s.extensions}</p>}
+        </details>
+      </li>
+    ))}
+  </ol>
+);
+
 /** The certificate's extensions, each with what it is for, its criticality, its OID and its value as items. */
 export const ExtensionsList: React.FC<{ cert: CertificateInfo }> = ({ cert }) => {
   const critical = cert.extensions.filter((e) => e.critical).length;
@@ -165,7 +207,7 @@ export const ExtensionsList: React.FC<{ cert: CertificateInfo }> = ({ cert }) =>
               {EXTENSION_ABOUT[ext.oid] && <p className="mt-1 text-[12px] text-faint leading-4">{EXTENSION_ABOUT[ext.oid]}</p>}
             </div>
             <div className="min-w-0 self-center">
-              <ExtensionValue oid={ext.oid} value={ext.value} />
+              {ext.scts?.length ? <SctList scts={ext.scts} /> : <ExtensionValue oid={ext.oid} value={ext.value} />}
             </div>
           </li>
         ))}
@@ -174,8 +216,11 @@ export const ExtensionsList: React.FC<{ cert: CertificateInfo }> = ({ cert }) =>
   );
 };
 
-const ocspToneAndLabel = (r: OcspInfo): [React.ComponentProps<typeof Badge>["tone"], string] =>
-  r.status === "good" ? ["success", "Good"] : r.status === "revoked" ? ["danger", "Revoked"] : ["warning", "Unknown"];
+/** An answer that is not signed for the issuer says nothing, whatever it claims. */
+const ocspToneAndLabel = (r: OcspInfo): [React.ComponentProps<typeof Badge>["tone"], string] => {
+  if (!r.signature_valid) return ["warning", "Unknown"];
+  return r.status === "good" ? ["success", "Good"] : r.status === "revoked" ? ["danger", "Revoked"] : ["warning", "Unknown"];
+};
 
 /**
  * Live RFC 6960 revocation check for one certificate against its issuer. Needs the issuer's PEM
@@ -193,7 +238,10 @@ export const OcspPanel: React.FC<{ cert: CertificateInfo; issuer: CertificateInf
     setBusy(true);
     setError(null);
     try {
-      setResult(await api.checkOcsp(cert.pem, issuer.pem));
+      const answer = await api.checkOcsp(cert.pem, issuer.pem);
+      setResult(answer);
+      if (answer.signature_valid && answer.status === "revoked") recordRevocation(cert.sha256_fingerprint, true);
+      else if (answer.signature_valid && answer.status === "good" && !answer.freshness_warning) recordRevocation(cert.sha256_fingerprint, false);
     } catch (err) {
       setResult(null);
       setError(errorMessage(err));
@@ -208,15 +256,12 @@ export const OcspPanel: React.FC<{ cert: CertificateInfo; issuer: CertificateInf
       </Button>
       {error && <span className="text-[12px] text-danger">{error}</span>}
       {result && (
-        <span className="inline-flex items-center gap-2 text-[12px] text-faint">
+        <span className="inline-flex flex-wrap items-center gap-2 text-[12px] text-faint" data-testid="ocsp-result">
           <Badge tone={ocspToneAndLabel(result)[0]}>{ocspToneAndLabel(result)[1]}</Badge>
-          {!result.signature_valid && (
-            <span title={result.signature_warning ?? undefined}>
-              <Badge tone="warning">Signature unverified</Badge>
-            </span>
-          )}
-          {result.status === "revoked" && result.revocation_time && <span>since {result.revocation_time}</span>}
+          {result.signature_valid && result.status === "revoked" && result.revocation_time && <span>since {result.revocation_time}</span>}
           <span>via {result.responder || result.url}</span>
+          {!result.signature_valid && <span className="text-warning">The response is not signed by the issuer or its OCSP signer{result.signature_warning ? `: ${result.signature_warning}` : "."}</span>}
+          {result.signature_valid && result.freshness_warning && <span className="text-warning">Not current: {result.freshness_warning}</span>}
         </span>
       )}
     </div>
@@ -255,7 +300,7 @@ export const ChainView: React.FC<{
                 <span className="min-w-0">
                   <span className="block text-[13px] font-semibold text-ink truncate">{cnOf(c.subject)}</span>
                   <span className="block text-[12px] text-faint truncate">
-                    {role} · issued by {cnOf(c.issuer)} · {c.public_key_algorithm} {c.key_size || ""}
+                    {role} · issued by {cnOf(c.issuer)} · {c.public_key_algorithm} {isPostQuantum(c.public_key_algorithm) ? keySizeLabel(c.public_key_algorithm, c.key_size) : c.key_size || ""}
                   </span>
                 </span>
               </button>
@@ -282,10 +327,11 @@ export const ChainView: React.FC<{
   );
 };
 
-export const TrustBanner: React.FC<{ trusted: boolean; error?: string | null }> = ({ trusted, error }) =>
+/** `message` says what was checked: which roots, and whether a host name was part of it. */
+export const TrustBanner: React.FC<{ trusted: boolean; error?: string | null; message?: string }> = ({ trusted, error, message = "Chain is trusted and valid for the hostname." }) =>
   trusted ? (
     <div className="flex items-center gap-2 rounded-control bg-success-tint border border-success/20 px-3.5 py-2.5 text-[13px] text-success font-medium">
-      <ShieldCheck className="w-4 h-4" /> Chain is trusted by this computer and valid for the hostname.
+      <ShieldCheck className="w-4 h-4" /> {message}
     </div>
   ) : (
     <div className="flex items-start gap-2 rounded-control bg-danger-tint border border-danger/20 px-3.5 py-2.5 text-[13px] text-danger">
@@ -317,7 +363,9 @@ export const ChainValidation: React.FC<{ certs: CertificateInfo[] }> = ({ certs 
     setError(null);
     try {
       const anchors = await api.systemTrustAnchors();
-      setProblems(await api.validateChain(leaf.pem, certs.slice(1).map((c) => c.pem).join(""), anchors, null, checkRevocation));
+      const found = await api.validateChain(leaf.pem, certs.slice(1).map((c) => c.pem).join(""), anchors, null, checkRevocation);
+      setProblems(found);
+      recordRevokedProblems(certs, found);
       setCheckedRevocation(checkRevocation);
     } catch (err) {
       setProblems(null);
@@ -339,7 +387,7 @@ export const ChainValidation: React.FC<{ certs: CertificateInfo[] }> = ({ certs 
         testId="validate-revocation"
       />
       {error && <Alert tone="danger">{error}</Alert>}
-      {problems && problems.length === 0 && <TrustBanner trusted />}
+      {problems && problems.length === 0 && <TrustBanner trusted message="Chain is trusted by this computer. No host name was checked." />}
       {problems && problems.length === 0 && checkedRevocation && <p className="text-[12px] text-faint">No certificate in the chain is revoked.</p>}
       {problems && problems.length > 0 && (
         <Alert tone="danger" title="Not trusted">
@@ -371,12 +419,17 @@ export const WarningList: React.FC<{ warnings: string[] }> = ({ warnings }) =>
 const roleOf = (c: CertificateInfo, index: number) => CERTIFICATE_ROLE_LABEL[certificateRole(c, index)];
 
 /** The chain drawn as a tree, root at the top and the certificate being verified at the bottom. */
-export const ChainTree: React.FC<{ chain: CertificateInfo[]; complete: boolean }> = ({ chain, complete }) => {
+export const ChainTree: React.FC<{ chain: CertificateInfo[]; complete: boolean; broken?: boolean }> = ({ chain, complete, broken }) => {
   // `chain` is leaf first; the tree reads from the root down.
   const top = [...chain].reverse();
   return (
     <ol className="space-y-0" aria-label="Certificate chain" data-testid="verify-chain-tree">
-      {!complete && (
+      {broken && (
+        <li className="flex items-center gap-2 text-[12px] text-danger pb-2">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> A certificate listed here did not sign the one below it.
+        </li>
+      )}
+      {!broken && !complete && !claimsSelfSigned(top[0]) && (
         <li className="flex items-center gap-2 text-[12px] text-warning pb-2">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> Issuer “{cnOf(top[0].issuer)}” is not open, so the chain stops here.
         </li>
@@ -389,7 +442,7 @@ export const ChainTree: React.FC<{ chain: CertificateInfo[]; complete: boolean }
             <span className="block text-[13px] font-medium text-ink truncate">{cnOf(c.subject)}</span>
             <span className="block text-[11.5px] text-faint truncate">
               {roleOf(c, chain.length - 1 - i)} · {c.public_key_algorithm}
-              {c.key_size ? ` ${c.key_size}` : ""} · until {c.valid_to}
+              {c.key_size ? ` ${isPostQuantum(c.public_key_algorithm) ? keySizeLabel(c.public_key_algorithm, c.key_size) : c.key_size}` : ""} · until {c.valid_to}
             </span>
           </span>
           <span className="ml-auto shrink-0">
@@ -415,7 +468,10 @@ const RevocationRow: React.FC<{ cert: CertificateInfo; issuer: CertificateInfo; 
     setBusy(true);
     setError(null);
     try {
-      setResults(await api.checkRevocation(cert.pem, issuer.pem));
+      const answers = await api.checkRevocation(cert.pem, issuer.pem);
+      setResults(answers);
+      if (answers.some((r) => r.status === "revoked")) recordRevocation(cert.sha256_fingerprint, true);
+      else if (answers.some((r) => r.status === "good")) recordRevocation(cert.sha256_fingerprint, false);
     } catch (err) {
       setResults(null);
       setError(errorMessage(err));
@@ -480,7 +536,9 @@ type AnchorChoice = "system" | "chain";
 export const VerifyCertificate: React.FC<{ cert: CertificateInfo; issuers: CertificateInfo[] }> = ({ cert, issuers }) => {
   const chain = [cert, ...issuers];
   const top = chain[chain.length - 1];
-  const complete = top.self_signed;
+  // Names and key identifiers can be copied, so only verified signatures make a chain complete.
+  const link = useChainLinks(cert, issuers);
+  const complete = top.self_signed && link === "linked";
   const root = complete ? top : null;
   const [anchor, setAnchor] = useState<AnchorChoice>("system");
   const [hostname, setHostname] = useState("");
@@ -501,7 +559,9 @@ export const VerifyCertificate: React.FC<{ cert: CertificateInfo; issuers: Certi
     try {
       const anchors = anchor === "chain" && root ? root.pem : await api.systemTrustAnchors();
       const intermediates = issuers.filter((c) => !(anchor === "chain" && c === root)).map((c) => c.pem).join("");
-      setProblems(await api.validateChain(cert.pem, intermediates, anchors, hostname.trim() || null, checkRevocation));
+      const found = await api.validateChain(cert.pem, intermediates, anchors, hostname.trim() || null, checkRevocation);
+      setProblems(found);
+      recordRevokedProblems(chain, found);
       setChecked({ anchor, revocation: checkRevocation, hostname: hostname.trim() });
     } catch (err) {
       setProblems(null);
@@ -518,16 +578,24 @@ export const VerifyCertificate: React.FC<{ cert: CertificateInfo; issuers: Certi
       <section className="space-y-2">
         <h4 className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-faint">Chain</h4>
         <div className="rounded-card border border-line px-4 py-3">
-          <ChainTree chain={chain} complete={complete} />
+          <ChainTree chain={chain} complete={complete} broken={link === "broken"} />
         </div>
         <ul className="flex flex-wrap gap-1.5" aria-label="Quick checks">
           <li>
-            <Badge tone={complete ? "success" : "warning"}>{complete ? `Chain complete · ${chain.length} certificate${chain.length === 1 ? "" : "s"}` : "Chain incomplete"}</Badge>
+            {link === "checking" ? (
+              <Badge>Checking signatures…</Badge>
+            ) : link === "broken" ? (
+              <Badge tone="danger">Chain signatures do not verify</Badge>
+            ) : (
+              <Badge tone={complete ? "success" : "warning"}>
+                {complete ? `Chain complete · ${chain.length} certificate${chain.length === 1 ? "" : "s"}` : top.self_signature_unverified ? "Root signature not verified" : "Chain incomplete"}
+              </Badge>
+            )}
           </li>
           <li>
             <Badge tone={timeProblems.length ? "danger" : "success"}>{timeProblems.length ? `${timeProblems.length} outside validity period` : "All within validity period"}</Badge>
           </li>
-          {cert.self_signed && (
+          {claimsSelfSigned(cert) && (
             <li>
               <Badge tone="warning">Self-signed</Badge>
             </li>
@@ -600,6 +668,8 @@ export const VerifyCertificate: React.FC<{ cert: CertificateInfo; issuers: Certi
         )}
       </section>
 
+      <ChainRepairPanel certs={chain} />
+
       <section className="space-y-2">
         <div className="flex items-center justify-between gap-3">
           <h4 className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-faint">Revocation status</h4>
@@ -611,7 +681,7 @@ export const VerifyCertificate: React.FC<{ cert: CertificateInfo; issuers: Certi
         </div>
         {checkable.length === 0 ? (
           <p className="text-[13px] text-faint">
-            {cert.self_signed ? "A self-signed certificate has no issuer to ask about revocation." : `Open the issuer “${cnOf(cert.issuer)}” to check revocation: the request needs its key and name.`}
+            {claimsSelfSigned(cert) ? "A self-signed certificate has no issuer to ask about revocation." : `Open the issuer “${cnOf(cert.issuer)}” to check revocation: the request needs its key and name.`}
           </p>
         ) : (
           <ul className="rounded-card border border-line divide-y divide-line">

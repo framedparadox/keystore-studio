@@ -5,10 +5,14 @@ import { canonicalAlias, entryIdRemap, entryKey, isKeyLocked, keyPasswordMatches
 import type { ConverterId } from "../lib/convert";
 import { setThresholds } from "../lib/metrics";
 import { applyTheme, cachedThemePreference, isThemePreference, watchSystemTheme, type ThemePreference } from "../lib/theme";
+import type { ToolboxId } from "../lib/toolbox";
+import type { SigningToolId } from "../lib/signing";
+import { mergeTemplates, restoreTemplates } from "../lib/templates";
+import { mergeEndpoints, restoreEndpoints, type ExamineMode } from "../lib/inspect";
 import { isCertificateBundle, isCertificateProbe, mergeCertificates, persistCertificates, toOpenCertificates, type PersistedCertificate } from "../lib/certificates";
 import { syncFolderMembers, withMembers } from "../lib/workspaces";
 import { useConfirm, useToast } from "../components/ui";
-import type { AppInfo, DataSource, FolderScan, KeystoreEntry, KeystoreFile, KeystoreFormat, OpenCertificate, OpenKeystore, Pkcs12Profile, TabType, VaultStatus, Workspace } from "../types/crypto";
+import type { AppInfo, ContainerReport, DataSource, IssuanceTemplate, FolderScan, KeystoreEntry, KeystoreFile, KeystoreFormat, OpenCertificate, OpenKeystore, Pkcs12Profile, TabType, VaultStatus, Workspace , EndpointCheck, MonitoredEndpoint } from "../types/crypto";
 
 const PREVIEW_CERTIFICATES_KEY = "keystore-studio.preview-certificates";
 const parseBrowserCertificates = async (data: DataSource) => (await import("../lib/browser-certificates")).parseBrowserCertificates(data);
@@ -32,6 +36,8 @@ export interface Settings {
   requireKeyUnlock: boolean;
   /** Tool id → the file or folder chosen for it on Settings → Tools. Absent tools are detected. */
   toolLocations: Record<string, string>;
+  /** The user agreed that Certificate Transparency searches send the domain to crt.sh. */
+  ctSearchAllowed: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -48,6 +54,7 @@ export const DEFAULT_SETTINGS: Settings = {
   tsaTrustPem: "",
   requireKeyUnlock: true,
   toolLocations: {},
+  ctSearchAllowed: false,
 };
 
 export interface RecentFile {
@@ -68,6 +75,10 @@ interface PersistedState {
   settings: Settings;
   /** The Certificates page. Optional: state saved before it existed has none. */
   certificates?: PersistedCertificate[];
+  /** Reusable issuance settings. */
+  templates?: IssuanceTemplate[];
+  /** Servers saved for expiry checks (host, port, STARTTLS protocol). */
+  endpoints?: MonitoredEndpoint[];
 }
 
 /** A file waiting for its password before it can be opened. */
@@ -119,11 +130,30 @@ interface Store {
   examineRequest: { path?: string; text?: string; nonce: number } | null;
   examine: (input: { path?: string; text?: string }) => void;
   jarRequest: { path: string; nonce: number } | null;
+  /** The CA & Signing tool another page (or the command palette) asked for. */
+  signingRequest: { tool: SigningToolId; nonce: number } | null;
+  openSigning: (tool: SigningToolId) => void;
   convertMode: ConverterId | null;
   converterInput: string | null;
   clearConverterInput: () => void;
   /** Opens the Convert page on one converter, or on the overview with null. */
   openConverter: (id: ConverterId | null, certificatePem?: string) => void;
+  /** The tool shown on the Toolbox page. */
+  /** The open Toolbox tool; null shows the dashboard of all of them. */
+  toolboxTool: ToolboxId | null;
+  /** A file handed to a Toolbox tool by the page that opened it; each tool takes it once, by nonce. */
+  toolboxRequest: { tool: ToolboxId; path: string; nonce: number } | null;
+  openToolbox: (id: ToolboxId | null, path?: string) => void;
+  /** The last request to show a particular part of Examine. */
+  examineModeRequest: { mode: ExamineMode; nonce: number } | null;
+  openExamine: (mode: ExamineMode) => void;
+  /** Servers saved for expiry checks, and this session's results by endpoint id. */
+  endpoints: MonitoredEndpoint[];
+  endpointChecks: Record<string, EndpointCheck>;
+  /** Adds endpoints not already listed. Returns how many were added. */
+  addEndpoints: (incoming: Omit<MonitoredEndpoint, "id">[]) => number;
+  removeEndpoint: (id: string) => void;
+  recordEndpointChecks: (checks: EndpointCheck[]) => void;
   // keystores
   keystores: OpenKeystore[];
   activeKeystoreId: string | null;
@@ -214,6 +244,11 @@ interface Store {
   settings: Settings;
   updateSettings: (patch: Partial<Settings>) => void;
   resetAppData: () => Promise<void>;
+
+  templates: IssuanceTemplate[];
+  /** Adds templates, replacing those with the same name. Returns how many are now stored. */
+  saveTemplates: (incoming: Omit<IssuanceTemplate, "id">[]) => number;
+  deleteTemplate: (id: string) => void;
 }
 
 const StoreContext = createContext<Store | null>(null);
@@ -239,8 +274,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [tab, setTab] = useState<TabType>("home");
   const [examineRequest, setExamineRequest] = useState<Store["examineRequest"]>(null);
   const [jarRequest, setJarRequest] = useState<Store["jarRequest"]>(null);
+  const [signingRequest, setSigningRequest] = useState<Store["signingRequest"]>(null);
   const [convertMode, setConvertMode] = useState<ConverterId | null>(null);
   const [converterInput, setConverterInput] = useState<string | null>(null);
+  const [templates, setTemplates] = useState<IssuanceTemplate[]>([]);
+  const templatesRef = useRef(templates);
+  templatesRef.current = templates;
+  const [toolboxTool, setToolboxTool] = useState<ToolboxId | null>(null);
+  const [toolboxRequest, setToolboxRequest] = useState<Store["toolboxRequest"]>(null);
+  const [endpoints, setEndpoints] = useState<MonitoredEndpoint[]>([]);
+  const endpointsRef = useRef(endpoints);
+  endpointsRef.current = endpoints;
+  const [endpointChecks, setEndpointChecks] = useState<Record<string, EndpointCheck>>({});
+  const [examineModeRequest, setExamineModeRequest] = useState<Store["examineModeRequest"]>(null);
 
   // Keystores and their undo/redo history live in refs, which are the single source of truth;
   // every change goes through setAll(), synchronously, and bumps `version` to re-render. This
@@ -749,9 +795,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const finishSaved = useCallback(
-    (ks: OpenKeystore, path: string, format: KeystoreFormat, password: string, mtimeMs?: number | null) => {
+    (ks: OpenKeystore, path: string, format: KeystoreFormat, password: string, mtimeMs?: number | null, container?: ContainerReport | null) => {
       const name = baseName(path);
-      const updated: OpenKeystore = applyLabels({ ...ks, path, name, format, dirty: false, updated_at: now(), source_mtime_ms: mtimeMs ?? Date.now() });
+      const updated: OpenKeystore = applyLabels({ ...ks, path, name, format, dirty: false, updated_at: now(), source_mtime_ms: mtimeMs ?? Date.now(), container: container ?? null });
       const mapping: Record<string, string> = {};
       ks.entries.forEach((e, i) => {
         if (e.id !== updated.entries[i].id) mapping[e.id] = updated.entries[i].id;
@@ -762,7 +808,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       // file, name and format: undoing an edit after "Save as" must not point the keystore back at
       // the old file, where the next Ctrl+S would write.
       const rebase = (snap: OpenKeystore[]) =>
-        snap.map((k) => (k.id === ks.id ? normalizeEntries({ ...k, path, name, format, source_mtime_ms: updated.source_mtime_ms, dirty: true }) : k));
+        snap.map((k) => (k.id === ks.id ? normalizeEntries({ ...k, path, name, format, source_mtime_ms: updated.source_mtime_ms, container: updated.container, dirty: true }) : k));
       // An edit made while the save was running is not in the file: keep it, still unsaved, rather
       // than replacing it with the snapshot that was written.
       const current = keystoresRef.current.find((k) => k.id === ks.id);
@@ -789,7 +835,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       try {
         const res = await api.saveKeystore(ks, ks.path, password, ks.format);
-        finishSaved(ks, res.path, res.format, password, res.mtime_ms);
+        finishSaved(ks, res.path, res.format, password, res.mtime_ms, res.container);
         void syncRememberedPassword(res.path, password);
         toast.success(`Saved ${res.name} (${res.byte_length.toLocaleString()} bytes).`);
         opts?.then?.();
@@ -805,7 +851,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (override) {
             try {
               const res = await api.saveKeystore(ks, ks.path, password, ks.format, null, true);
-              finishSaved(ks, res.path, res.format, password, res.mtime_ms);
+              finishSaved(ks, res.path, res.format, password, res.mtime_ms, res.container);
               void syncRememberedPassword(res.path, password);
               toast.success(`Saved ${res.name} (${res.byte_length.toLocaleString()} bytes).`);
               opts?.then?.();
@@ -833,7 +879,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       try {
         const res = await api.saveKeystore(ks, path, password, format, mac, force);
-        finishSaved(ks, res.path, res.format, password, res.mtime_ms);
+        finishSaved(ks, res.path, res.format, password, res.mtime_ms, res.container);
         rememberOnSave.current.delete(ks.id);
         setPendingSave(null);
         toast.success(`Saved ${res.name} as ${res.format} (${res.byte_length.toLocaleString()} bytes).`);
@@ -1085,6 +1131,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setCertificates([]);
     setWorkspaces([]);
     setActiveWorkspaceId(null);
+    setTemplates([]);
+    endpointsRef.current = [];
+    setEndpoints([]);
+    setEndpointChecks({});
     setLabels({});
     setRecentFiles([]);
     setSettings(DEFAULT_SETTINGS);
@@ -1131,6 +1181,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           setWorkspaces(raw.workspaces ?? []);
           setActiveWorkspaceId(raw.activeWorkspaceId ?? raw.workspaces?.[0]?.id ?? null);
           setLabels(raw.labels ?? {});
+          setTemplates(restoreTemplates(raw.templates, uid));
+          setEndpoints(restoreEndpoints(raw.endpoints, uid));
           labelsRef.current = raw.labels ?? {};
           setRecentFiles(raw.recentFiles ?? []);
           // Certificates are public, so they come back whatever restoreSession says, like workspaces.
@@ -1174,6 +1226,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // -------------------------------------------------------------- persistence
   const persistTimer = useRef<number | undefined>(undefined);
+  /** The last reason saving the session failed, so it is reported once rather than on every edit. */
+  const persistError = useRef<string | null>(null);
   useEffect(() => {
     if (!ready) return;
     window.clearTimeout(persistTimer.current);
@@ -1196,10 +1250,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         labels,
         settings,
         certificates: persistCertificates(certificates),
+        templates,
+        endpoints,
       };
-      api.saveAppState(state).catch(() => undefined);
+      api
+        .saveAppState(state)
+        .then(() => {
+          persistError.current = null;
+        })
+        .catch((err) => {
+          const message = errorMessage(err);
+          if (persistError.current === message) return;
+          persistError.current = message;
+          toast.error(`Your session is not being saved: ${message}`);
+        });
     }, 400);
-  }, [ready, desktop, version, activeKeystoreId, recentFiles, workspaces, activeWorkspaceId, labels, settings, certificates]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ready, desktop, version, activeKeystoreId, recentFiles, workspaces, activeWorkspaceId, labels, settings, certificates, templates, endpoints]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ------------------------------------------------- auto-lock on inactivity
   // One timer locks both the vault and the key pairs unlocked this session: a key unlocked hours
@@ -1273,6 +1339,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setTab("examine");
     },
     jarRequest,
+    signingRequest,
+    openSigning: (tool) => {
+      setSigningRequest({ tool, nonce: Date.now() });
+      setTab("ca_signing");
+    },
     convertMode,
     converterInput,
     clearConverterInput: () => setConverterInput(null),
@@ -1280,6 +1351,35 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setConvertMode(id);
       setConverterInput(id === "certificate" ? certificatePem ?? null : null);
       setTab("convert");
+    },
+    toolboxTool,
+    toolboxRequest,
+    endpoints,
+    endpointChecks,
+    addEndpoints: (incoming) => {
+      const before = endpointsRef.current.length;
+      const next = mergeEndpoints(endpointsRef.current, incoming, uid);
+      endpointsRef.current = next;
+      setEndpoints(next);
+      return next.length - before;
+    },
+    removeEndpoint: (id) => {
+      const next = endpointsRef.current.filter((e) => e.id !== id);
+      endpointsRef.current = next;
+      setEndpoints(next);
+      setEndpointChecks(({ [id]: _gone, ...rest }) => rest);
+    },
+    recordEndpointChecks: (checks) =>
+      setEndpointChecks((all) => ({ ...all, ...Object.fromEntries(checks.filter((c) => endpointsRef.current.some((e) => e.id === c.id)).map((c) => [c.id, c])) })),
+    examineModeRequest,
+    openExamine: (mode) => {
+      setExamineModeRequest({ mode, nonce: Date.now() + Math.random() });
+      setTab("examine");
+    },
+    openToolbox: (id, path) => {
+      if (id && path) setToolboxRequest({ tool: id, path, nonce: Date.now() });
+      setToolboxTool(id);
+      setTab("toolbox");
     },
     keystores,
     activeKeystoreId: activeKeystore?.id ?? null,
@@ -1350,6 +1450,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     settings,
     updateSettings,
     resetAppData,
+    templates,
+    saveTemplates: (incoming) => {
+      const next = mergeTemplates(templatesRef.current, incoming.map((t) => ({ ...t, id: uid() })));
+      templatesRef.current = next;
+      setTemplates(next);
+      return next.length;
+    },
+    deleteTemplate: (id) => {
+      const next = templatesRef.current.filter((t) => t.id !== id);
+      templatesRef.current = next;
+      setTemplates(next);
+    },
   };
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;

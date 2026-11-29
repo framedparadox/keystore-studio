@@ -2,7 +2,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { KeystoreEntry } from "../types/crypto";
-import { ValidityCell } from "./entry";
+import { AlgorithmCell, ValidityCell } from "./entry";
 
 const entry: KeystoreEntry = {
   id: "certificate",
@@ -39,5 +39,22 @@ describe("ValidityCell", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("AlgorithmCell", () => {
+  it("calls a stored password a password, not a cipher with a key size", () => {
+    const html = renderToStaticMarkup(<AlgorithmCell entry={{ ...entry, entry_type: "SecretKey", algorithm: "PBEWithMD5AndDES", key_size: 136 }} />);
+    expect(html).toContain(">Password</span>");
+    expect(html).not.toContain("136");
+    expect(html).not.toContain("MD5");
+  });
+});
+
+describe("AlgorithmCell for post-quantum keys", () => {
+  it("measures the public key in bytes", () => {
+    const html = renderToStaticMarkup(<AlgorithmCell entry={{ ...entry, algorithm: "ML-DSA-65", key_size: 15616, is_post_quantum: true }} />);
+    expect(html).toContain("1952-byte key");
+    expect(html).not.toContain("15616");
   });
 });

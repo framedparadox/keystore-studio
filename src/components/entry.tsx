@@ -1,12 +1,13 @@
 import React from "react";
 import clsx from "clsx";
-import { AlertTriangle, CheckCircle2, Clock, ClockAlert, FileBadge, KeyRound, KeySquare, Lock, LockOpen, Minus, XCircle, Infinity as InfinityIcon } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock, ClockAlert, FileBadge, KeyRound, KeySquare, Lock, LockOpen, Minus, ShieldX, XCircle, Infinity as InfinityIcon } from "lucide-react";
 import { EntryType, KeystoreEntry } from "../types/crypto";
 import { Badge, badgeTones, Meter, Tone } from "./ui";
 import { daysUntilExpiry, expiryStatus, ExpiryStatus, formatDuration, isWeak, keyAgeDays, lifeUsed } from "../lib/metrics";
-import { CERTIFICATE_ROLE_LABEL, CertificateRole, certificateRole, cnOf, ENTRY_TYPE_LABEL, entryTypeName, lockState, LockState } from "../lib/keystore";
+import { CERTIFICATE_ROLE_LABEL, CertificateRole, certificateRole, cnOf, ENTRY_TYPE_LABEL, entryTypeName, lockState, LockState, PASSWORD_ALGORITHM, isPostQuantum, keySizeLabel } from "../lib/keystore";
 import { CERTIFICATE_ROLE_VIEW } from "./certificate-icons";
 import { useStore } from "../state/store";
+import { useRevoked } from "../lib/revoked";
 
 /*
  * Display atoms for keystore entries, shared by every table that lists them.
@@ -140,17 +141,21 @@ export const LockCell: React.FC<{ entry: KeystoreEntry }> = ({ entry }) => {
 
 export const EntryTypeBadge: React.FC<{ type: EntryType }> = ({ type }) => <Badge tone="neutral">{ENTRY_TYPE_LABEL[type]}</Badge>;
 
-export const AlgorithmCell: React.FC<{ entry: KeystoreEntry }> = ({ entry }) => (
-  <div className="min-w-0">
-    <div className="flex items-center gap-1.5">
-      <span className="text-ink font-medium">{entry.algorithm || "—"}</span>
-      {entry.is_post_quantum && entry.entry_type !== "SecretKey" && <Badge tone="brand">PQC</Badge>}
+export const AlgorithmCell: React.FC<{ entry: KeystoreEntry }> = ({ entry }) => {
+  // A stored password carries Java's scheme name and its length in bytes: neither describes a key.
+  const password = entry.algorithm === PASSWORD_ALGORITHM;
+  return (
+    <div className="min-w-0">
+      <div className="flex items-center gap-1.5">
+        <span className="text-ink font-medium">{password ? "Password" : entry.algorithm || "—"}</span>
+        {entry.is_post_quantum && entry.entry_type !== "SecretKey" && <Badge tone="brand">PQC</Badge>}
+      </div>
+      <div className="text-[12px] text-faint tabular-nums">
+        {password ? "" : entry.curve && entry.algorithm === "ECDSA" ? entry.curve : isPostQuantum(entry.algorithm) ? keySizeLabel(entry.algorithm, entry.key_size) : entry.key_size ? `${entry.key_size} bits` : ""}
+      </div>
     </div>
-    <div className="text-[12px] text-faint tabular-nums">
-      {entry.curve && entry.algorithm === "ECDSA" ? entry.curve : entry.key_size ? `${entry.key_size} bits` : ""}
-    </div>
-  </div>
-);
+  );
+};
 
 const EXPIRY_TONE: Record<ExpiryStatus, Tone> = {
   expired: "danger",
@@ -228,6 +233,7 @@ type HealthView = { key: string; label: string; detail: string; tone: Tone; icon
 
 /** Every status an entry can have, each with its own glyph. */
 export const HEALTH_VIEWS = {
+  revoked: { key: "revoked", label: "Revoked", detail: "Revoked, according to a check made in this session", tone: "danger", icon: ShieldX },
   expired: { key: "expired", label: "Expired", detail: "Expired", tone: "danger", icon: XCircle },
   weak: { key: "weak", label: "Weak", detail: "Weak", tone: "danger", icon: AlertTriangle },
   critical: { key: "critical", label: "Expires soon", detail: "Expires soon", tone: "danger", icon: ClockAlert },
@@ -236,7 +242,8 @@ export const HEALTH_VIEWS = {
 } satisfies Record<string, HealthView>;
 
 /** What the status of an entry is: a glyph, a word and a tone. */
-export const healthView = (entry: KeystoreEntry): HealthView => {
+export const healthView = (entry: KeystoreEntry, revoked?: ReadonlySet<string>): HealthView => {
+  if (revoked && entry.certificate_chain.some((c) => revoked.has(c.sha256_fingerprint))) return HEALTH_VIEWS.revoked;
   const status = expiryStatus(entry);
   if (status === "expired") return HEALTH_VIEWS.expired;
   if (isWeak(entry)) return entry.weak_reasons.length ? { ...HEALTH_VIEWS.weak, detail: `Weak: ${entry.weak_reasons.join("; ")}` } : HEALTH_VIEWS.weak;
@@ -247,9 +254,9 @@ export const healthView = (entry: KeystoreEntry): HealthView => {
 
 /** Status pill: icon + label so state never relies on color alone. */
 export const HealthBadge: React.FC<{ entry: KeystoreEntry }> = ({ entry }) => {
-  const v = healthView(entry);
+  const v = healthView(entry, useRevoked());
   return (
-    <span title={v.key === "weak" ? entry.weak_reasons.join("\n") : undefined}>
+    <span title={v.key === "weak" ? entry.weak_reasons.join("\n") : v.key === "revoked" ? v.detail : undefined}>
       <Badge tone={v.tone} icon={v.icon}>
         {v.label}
       </Badge>
@@ -259,7 +266,7 @@ export const HealthBadge: React.FC<{ entry: KeystoreEntry }> = ({ entry }) => {
 
 /** Status for a narrow column: the glyph alone, the word in the tooltip and for screen readers. */
 export const HealthIcon: React.FC<{ entry: KeystoreEntry }> = ({ entry }) => {
-  const v = healthView(entry);
+  const v = healthView(entry, useRevoked());
   return (
     <span role="img" aria-label={v.detail} title={v.detail} data-health={v.key} className={clsx("inline-flex items-center justify-center w-6 h-6 rounded-full border", badgeTones[v.tone])}>
       <v.icon className="w-3.5 h-3.5" aria-hidden />

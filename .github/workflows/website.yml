@@ -14,6 +14,10 @@ on:
       - "!website/downloads/*.exe"
       - "!website/downloads/*.msi"
       - "!website/downloads/*.dmg"
+      - "!website/downloads/*.msi"
+      - "!website/downloads/*.AppImage"
+      - "!website/downloads/*.deb"
+      - "!website/downloads/*.rpm"
       - ".github/workflows/website.yml"
   workflow_dispatch:
 

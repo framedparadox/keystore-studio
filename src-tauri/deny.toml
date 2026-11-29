@@ -20,11 +20,12 @@ ignore = [
   # a release built on elliptic-curve 0.14.
   { id = "RUSTSEC-2026-0387", reason = "ECDSA timing; no remote timing surface in a local desktop app, and no upgrade path until elliptic-curve 0.14" },
 
-  # rsa 0.9: the Marvin attack, a timing side channel in PKCS#1 v1.5 *decryption*. It needs an
-  # attacker who can submit many ciphertexts and time the replies. Keystore Studio only signs and
-  # verifies, never decrypts attacker-supplied ciphertext, so there is no oracle to query. No fixed
+  # rsa 0.9: the Marvin attack, a timing side channel in RSA private key operations, exploited
+  # through decryption. It needs an attacker who can submit many ciphertexts and time the replies.
+  # Keystore Studio decrypts (CMS, src/cmsenc.rs) only a message the user opens, one at a time, on
+  # their own computer, and answers nobody over a network, so there is no oracle to query. No fixed
   # release of the rsa crate exists; revisit when 0.10 ships.
-  { id = "RUSTSEC-2023-0071", reason = "RSA decryption oracle; this app only signs and verifies, and is a local tool" },
+  { id = "RUSTSEC-2023-0071", reason = "RSA timing oracle; local tool that decrypts only on the user's request and serves no one" },
 
   # Unmaintained transitive dependencies pulled in by Tauri, not chosen here and not reachable from
   # the engine. They disappear when Tauri updates them.

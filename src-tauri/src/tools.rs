@@ -160,8 +160,11 @@ fn pick_bcprov(candidates: Vec<std::path::PathBuf>) -> Option<(String, Option<St
         .filter(|p| p.is_file())
         .filter(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).is_some_and(|n| n.starts_with("bcprov") && n.ends_with(".jar") && !n.contains("sources") && !n.contains("javadoc")))
         .collect();
-    // The newest version sorts last.
-    jars.sort();
+    // The newest version sorts last. The version is what follows the last '-' in the file name.
+    jars.sort_by_cached_key(|p| {
+        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        (numbers(stem.rsplit('-').next().unwrap_or("")), numbers(&stem), p.clone())
+    });
     let jar = jars.pop()?;
     let name = jar.file_stem()?.to_string_lossy().into_owned();
     let version = name.rsplit('-').next().filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit())).map(String::from);
@@ -277,7 +280,8 @@ fn probe_lines(exe_path: &str, args: &[&str], path_env: &str) -> Option<Vec<Stri
     let stdout = stdout_rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
     let stderr = stderr_rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
     let text = if !stdout.is_empty() { stdout } else { stderr };
-    let lines: Vec<String> = String::from_utf8_lossy(&text).lines()
+    let lines: Vec<String> = String::from_utf8_lossy(&text)
+        .lines()
         .map(str::trim)
         // A JVM prints `Picked up JAVA_TOOL_OPTIONS: …` (or _JAVA_OPTIONS) before its version.
         .filter(|l| !l.is_empty() && !l.starts_with("Picked up "))
@@ -286,22 +290,33 @@ fn probe_lines(exe_path: &str, args: &[&str], path_env: &str) -> Option<Vec<Stri
     (!lines.is_empty()).then_some(lines)
 }
 
+/// The runs of digits in a name, for comparing versions: `1.80` is newer than `1.9`, and
+/// `jdk-21` than `jdk-9`.
+fn numbers(name: &str) -> Vec<u64> {
+    name.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect()
+}
+
+/// Orders install folders under `root` by the version in each one's name, newest first.
+fn newest_first(dirs: &mut [PathBuf], root: &Path) {
+    dirs.sort_by_cached_key(|dir| {
+        let name = dir.strip_prefix(root).ok().and_then(|p| p.components().next()).map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+        // `java-1.8.0-openjdk` is Java 8, not Java 1.
+        let mut version = numbers(&name);
+        if version.first() == Some(&1) && version.len() > 1 {
+            version.remove(0);
+        }
+        std::cmp::Reverse((version, name))
+    });
+}
+
 /// Folders a tool is often installed in without being on PATH: a JDK under JAVA_HOME or the
 /// platform's JVM folder, OpenSSL and OpenSSH from Git for Windows, PuTTY's own folder, Homebrew's
 /// keg-only openssl. Searched after PATH, so PATH wins when both have it.
 fn well_known_dirs(tool_group: &str) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
     let children_bin = |root: &Path, suffix: &[&str]| -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = std::fs::read_dir(root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| suffix.iter().fold(e.path(), |p, s| p.join(s)))
-            .filter(|p| p.is_dir())
-            .collect();
-        // Newest version (by name) first.
-        out.sort();
-        out.reverse();
+        let mut out: Vec<PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| suffix.iter().fold(e.path(), |p, s| p.join(s))).filter(|p| p.is_dir()).collect();
+        newest_first(&mut out, root);
         out
     };
     if tool_group == "java" {
@@ -373,7 +388,13 @@ fn parse_version(id: &str, line: &str) -> (Option<String>, Option<String>) {
     match id {
         "java" => {
             // `openjdk version "21.0.2" 2024-01-16`, `java version "1.8.0_392"`.
-            let vendor = if lower.starts_with("openjdk") { Some("OpenJDK") } else if lower.starts_with("java") { Some("Oracle Java") } else { None };
+            let vendor = if lower.starts_with("openjdk") {
+                Some("OpenJDK")
+            } else if lower.starts_with("java") {
+                Some("Oracle Java")
+            } else {
+                None
+            };
             (quoted().filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit())), vendor.map(String::from))
         }
         "keytool" | "jarsigner" => (line.strip_prefix(id).map(str::trim).and_then(first_number), None),
@@ -398,10 +419,7 @@ fn parse_version(id: &str, line: &str) -> (Option<String>, Option<String>) {
 fn java_vendor(exe: &str, path_env: &str) -> Option<String> {
     let lines = probe_lines(exe, &["-version"], path_env)?;
     let runtime = lines.get(1)?;
-    ["Temurin", "Zulu", "Corretto", "Microsoft", "GraalVM", "Homebrew", "Red_Hat", "SapMachine", "JetBrains", "Liberica"]
-        .iter()
-        .find(|v| runtime.contains(*v))
-        .map(|v| v.replace('_', " "))
+    ["Temurin", "Zulu", "Corretto", "Microsoft", "GraalVM", "Homebrew", "Red_Hat", "SapMachine", "JetBrains", "Liberica"].iter().find(|v| runtime.contains(*v)).map(|v| v.replace('_', " "))
 }
 
 /// The user's chosen location for a tool, made absolute and trimmed. Empty means "detect".
@@ -428,10 +446,12 @@ pub fn status(overrides: &HashMap<String, String>) -> Vec<ToolStatus> {
                         },
                     };
                     let version_line = match (version_from, found.as_deref()) {
-                        // The sibling (ssh for ssh-keygen) is looked for next to the tool first.
+                        // The sibling (ssh for ssh-keygen) is looked for next to the tool. For a
+                        // chosen location there is no fallback to PATH: that would report another
+                        // installation's version as this one's.
                         (Some(sibling), Some(exe)) => {
                             let dir = Path::new(exe).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-                            find_on_path(sibling, &dir).or_else(|| find_on_path(sibling, &path_env)).and_then(|s| probe_version(&s, version_args, &path_env))
+                            find_on_path(sibling, &dir).or_else(|| find_on_path(sibling, &path_env).filter(|_| source != Some("custom"))).and_then(|s| probe_version(&s, version_args, &path_env))
                         }
                         (None, Some(exe)) => probe_version(exe, version_args, &path_env),
                         _ => None,
@@ -528,6 +548,31 @@ mod tests {
         assert_eq!(parse_version("ssh-keygen", "OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2"), (Some("9.5p1".into()), Some("OpenSSH".into())));
         assert_eq!(parse_version("puttygen", "puttygen: Release 0.81"), (Some("0.81".into()), None));
         assert_eq!(parse_version("puttygen", "puttygen: Development snapshot"), (None, None));
+    }
+
+    #[test]
+    fn newer_versions_win_by_number_not_by_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let jars: Vec<PathBuf> = ["bcprov-1.9.jar", "bcprov-1.80.jar", "bcprov-1.78.1.jar"].iter().map(|n| dir.path().join(n)).collect();
+        jars.iter().for_each(|p| std::fs::write(p, b"x").unwrap());
+        assert_eq!(pick_bcprov(jars).unwrap().1.as_deref(), Some("1.80"));
+        let root = Path::new("/jvms");
+        let mut dirs: Vec<PathBuf> = ["jdk-9.jdk", "jdk-21.jdk", "temurin-17.jdk", "java-1.8.0-openjdk"].iter().map(|n| root.join(n).join("bin")).collect();
+        newest_first(&mut dirs, root);
+        let order: Vec<_> = dirs.iter().map(|d| d.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(order, ["jdk-21.jdk", "temurin-17.jdk", "jdk-9.jdk", "java-1.8.0-openjdk"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_custom_ssh_keygen_does_not_borrow_the_version_of_another_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = find_on_path("sh", &search_path()).unwrap();
+        std::fs::copy(sh, dir.path().join("ssh-keygen")).unwrap();
+        let overrides = HashMap::from([("ssh-keygen".to_string(), dir.path().to_string_lossy().into_owned())]);
+        let tool = status(&overrides).into_iter().find(|t| t.id == "ssh-keygen").unwrap();
+        assert!(tool.available);
+        assert_eq!((tool.version, tool.version_line), (None, None));
     }
 
     #[cfg(unix)]

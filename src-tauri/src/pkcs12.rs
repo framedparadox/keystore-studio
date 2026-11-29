@@ -9,6 +9,7 @@
 //! certificates carry Oracle's trustedKeyUsage attribute so keytool lists them as
 //! `trustedCertEntry`; secret keys use Java's SecretBag layout.
 
+use crate::container::{Report, Section};
 use crate::entry;
 use crate::keys::{self, PrivateKey};
 use crate::model::KeystoreEntry;
@@ -101,6 +102,9 @@ fn read_safe_contents(der: &[u8]) -> Res<Vec<RawBag>> {
     .map_err(|err| format!("invalid: malformed PKCS#12 SafeContents: {err}"))
 }
 
+/// The secret key algorithm under which keytool stores a password (`-importpass`).
+pub const PASSWORD_ALGORITHM: &str = "PBEWithMD5AndDES";
+
 fn secret_algorithm_name(arcs: &[u64]) -> String {
     match arcs {
         a if a == oids::AES || a.starts_with(oids::AES) => "AES".into(),
@@ -110,6 +114,8 @@ fn secret_algorithm_name(arcs: &[u64]) -> String {
         a if a == oids::HMAC_SHA384 => "HmacSHA384".into(),
         a if a == oids::HMAC_SHA512 => "HmacSHA512".into(),
         a if a == oids::DES_EDE3_CBC => "DESede".into(),
+        // A password stored with `keytool -importpass`: Java names it after this scheme.
+        a if a == oids::PBE_MD5_DES => PASSWORD_ALGORITHM.into(),
         other => oids::oid_str(other),
     }
 }
@@ -123,7 +129,8 @@ fn secret_algorithm_oid(name: &str) -> Res<&'static [u64]> {
         "HmacSHA384" => oids::HMAC_SHA384,
         "HmacSHA512" => oids::HMAC_SHA512,
         "DESede" => oids::DES_EDE3_CBC,
-        other => return Err(format!("unsupported: PKCS#12 cannot store '{other}' secret keys (supported: AES, HmacSHA*, DESede)")),
+        PASSWORD_ALGORITHM => oids::PBE_MD5_DES,
+        other => return Err(format!("unsupported: PKCS#12 cannot store '{other}' secret keys (supported: AES, HmacSHA*, DESede and stored passwords)")),
     })
 }
 
@@ -225,15 +232,24 @@ pub fn decode(bytes: &[u8], password: &str) -> Res<Vec<KeystoreEntry>> {
     decode_with_key_passwords(bytes, password, &std::collections::HashMap::new())
 }
 
-pub fn decode_with_key_passwords(bytes: &[u8], password: &str, key_passwords: &std::collections::HashMap<String, String>) -> Res<Vec<KeystoreEntry>> {
+struct Mac {
+    alg: pbe::AlgorithmId,
+    digest: Vec<u8>,
+    salt: Vec<u8>,
+    iterations: u64,
+}
+
+/// One `ContentInfo` of the authenticated safe.
+enum Ci {
+    Data(Vec<u8>),
+    Encrypted(pbe::AlgorithmId, Vec<u8>),
+    Enveloped,
+}
+
+/// The authenticated safe's bytes and the MAC over them.
+fn parse_pfx(bytes: &[u8]) -> Res<(Vec<u8>, Option<Mac>)> {
     check_der_lengths(bytes)?;
-    struct Mac {
-        alg: pbe::AlgorithmId,
-        digest: Vec<u8>,
-        salt: Vec<u8>,
-        iterations: u64,
-    }
-    let (auth_safe, mac) = yasna::parse_ber(bytes, |r| {
+    yasna::parse_ber(bytes, |r| {
         r.read_sequence(|r| {
             let _version = r.next().read_u8()?;
             let (ct, content) = r.next().read_sequence(|r| {
@@ -259,31 +275,13 @@ pub fn decode_with_key_passwords(bytes: &[u8], password: &str, key_passwords: &s
             Ok((content, mac))
         })
     })
-    .map_err(|_| "unrecognized: not a valid PKCS#12 file (public-key-signed PFX files are not supported)".to_string())?;
+    .map_err(|_| "unrecognized: not a valid PKCS#12 file (public-key-signed PFX files are not supported)".to_string())
+}
 
-    let mac_verified = mac.is_some();
-    if let Some(mac) = &mac {
-        let computed = if mac.alg.oid == oids::PBMAC1 {
-            // RFC 9579: PBKDF2 over the UTF-8 password, with the parameters inside the
-            // AlgorithmIdentifier rather than the surrounding salt and iteration count.
-            let params = mac.alg.params.as_deref().ok_or("invalid: PBMAC1 MAC is missing its parameters")?;
-            pbe::parse_pbmac1_params(params)?.mac(password, &auth_safe)?
-        } else {
-            let hash = HashAlg::from_digest_oid(&mac.alg.oid).ok_or_else(|| format!("unsupported: PKCS#12 MAC algorithm {}", oids::oid_str(&mac.alg.oid)))?;
-            let key = pbe::pkcs12_kdf(hash, password, &mac.salt, mac.iterations, 3, hash.output_len());
-            hash.hmac(&key, &auth_safe)
-        };
-        if computed != mac.digest {
-            return Err(WRONG_PASSWORD.into());
-        }
-    }
-
-    enum Ci {
-        Data(Vec<u8>),
-        Encrypted(pbe::AlgorithmId, Vec<u8>),
-        Enveloped,
-    }
-    let infos: Vec<Ci> = yasna::parse_ber(&auth_safe, |r| {
+fn parse_auth_safe(auth_safe: &[u8]) -> Res<Vec<Ci>> {
+    // The content is a second encoding inside the first, so its lengths need checking too.
+    check_der_lengths(auth_safe)?;
+    yasna::parse_ber(auth_safe, |r| {
         let mut out = Vec::new();
         r.read_sequence_of(|r| {
             r.read_sequence(|r| {
@@ -314,7 +312,35 @@ pub fn decode_with_key_passwords(bytes: &[u8], password: &str, key_passwords: &s
         })?;
         Ok(out)
     })
-    .map_err(|err| format!("invalid: malformed PKCS#12 AuthenticatedSafe: {err}"))?;
+    .map_err(|err| format!("invalid: malformed PKCS#12 AuthenticatedSafe: {err}"))
+}
+
+/// The MAC of `auth_safe` under `password`, as the file's algorithm computes it.
+fn compute_mac(mac: &Mac, password: &str, auth_safe: &[u8]) -> Res<Vec<u8>> {
+    Ok(if mac.alg.oid == oids::PBMAC1 {
+        // RFC 9579: PBKDF2 over the UTF-8 password, with the parameters inside the
+        // AlgorithmIdentifier rather than the surrounding salt and iteration count.
+        let params = mac.alg.params.as_deref().ok_or("invalid: PBMAC1 MAC is missing its parameters")?;
+        pbe::parse_pbmac1_params(params)?.mac(password, auth_safe)?
+    } else {
+        let hash = HashAlg::from_digest_oid(&mac.alg.oid).ok_or_else(|| format!("unsupported: PKCS#12 MAC algorithm {}", oids::oid_str(&mac.alg.oid)))?;
+        pbe::check_iterations(mac.iterations)?;
+        let key = pbe::pkcs12_kdf(hash, password, &mac.salt, mac.iterations, 3, hash.output_len());
+        hash.hmac(&key, auth_safe)
+    })
+}
+
+pub fn decode_with_key_passwords(bytes: &[u8], password: &str, key_passwords: &std::collections::HashMap<String, String>) -> Res<Vec<KeystoreEntry>> {
+    let (auth_safe, mac) = parse_pfx(bytes)?;
+
+    let mac_verified = mac.is_some();
+    if let Some(mac) = &mac
+        && compute_mac(mac, password, &auth_safe)? != mac.digest
+    {
+        return Err(WRONG_PASSWORD.into());
+    }
+
+    let infos = parse_auth_safe(&auth_safe)?;
 
     let mut collected = Collected::default();
     for ci in infos {
@@ -329,6 +355,142 @@ pub fn decode_with_key_passwords(bytes: &[u8], password: &str, key_passwords: &s
     assemble(collected)
 }
 
+/// The container's protection for [`crate::container::report`].
+pub(crate) fn describe(bytes: &[u8], password: Option<&str>, report: &mut Report) -> Res<()> {
+    let (auth_safe, mac) = parse_pfx(bytes)?;
+    let mut integrity = Section::new("Integrity");
+    match &mac {
+        None => {
+            integrity.row("MAC", "none");
+            report.finding("medium", "No integrity MAC", "Nothing protects the file against alteration: it has no MAC.");
+        }
+        Some(mac) => {
+            if mac.alg.oid == oids::PBMAC1 {
+                let params = pbe::parse_pbmac1_params(mac.alg.params.as_deref().unwrap_or(&[]))?;
+                integrity.row("MAC", params.describe());
+                integrity.row("Iterations", params.iterations.to_string());
+                integrity.row("Salt length", format!("{} bytes", params.salt.len()));
+                report.iterations(params.iterations, "The integrity MAC");
+            } else {
+                let name = HashAlg::from_digest_oid(&mac.alg.oid).map(|h| h.name().to_string()).unwrap_or_else(|| if mac.alg.oid == oids::MD5 { "MD5".into() } else { oids::oid_str(&mac.alg.oid) });
+                integrity.row("MAC", format!("HMAC with {name} (PKCS#12 key derivation)"));
+                integrity.row("Iterations", mac.iterations.to_string());
+                integrity.row("Salt length", format!("{} bytes", mac.salt.len()));
+                integrity.row("MAC length", format!("{} bytes", mac.digest.len()));
+                if mac.alg.oid == oids::MD5 {
+                    report.finding("high", "MD5 integrity MAC", "The integrity MAC uses MD5.");
+                } else if mac.alg.oid == oids::SHA1 {
+                    report.finding("low", "SHA-1 integrity MAC", "The integrity MAC uses SHA-1, an old default. Saving as PKCS#12 with the default profile writes SHA-256.");
+                }
+                report.iterations(mac.iterations, "The integrity MAC");
+            }
+            if let Some(password) = password {
+                let verified = match compute_mac(mac, password, &auth_safe) {
+                    Ok(computed) if computed == mac.digest => "yes".to_string(),
+                    Ok(_) => "no: wrong password, or the file was altered".to_string(),
+                    Err(err) => err,
+                };
+                integrity.row("Verified with the password", verified);
+            }
+        }
+    }
+    report.sections.push(integrity);
+    for (index, ci) in parse_auth_safe(&auth_safe)?.into_iter().enumerate() {
+        let mut section = Section::new(format!("Safe {}", index + 1));
+        let safe = match ci {
+            Ci::Data(data) => {
+                section.row("Contents encryption", "none (bags are readable; keys may be encrypted one by one)");
+                Some((data, false))
+            }
+            Ci::Encrypted(alg, data) => {
+                let description = report.protection(&alg, "A safe");
+                section.row("Contents encryption", description);
+                match password {
+                    Some(password) => match pbe::decrypt(&alg, password, &data) {
+                        Ok(plain) => Some((plain, true)),
+                        Err(err) => {
+                            section.row("Contents", format!("not opened: {err}"));
+                            None
+                        }
+                    },
+                    None => {
+                        section.row("Contents", "encrypted; give the password to list them");
+                        None
+                    }
+                }
+            }
+            Ci::Enveloped => {
+                section.row("Contents encryption", "public key (enveloped data), which Keystore Studio does not open");
+                None
+            }
+        };
+        if let Some((safe, encrypted)) = safe {
+            match check_der_lengths(&safe).and_then(|()| read_safe_contents(&safe)) {
+                Ok(bags) => describe_bags(bags, encrypted, &mut section, report, 0)?,
+                Err(err) => section.row("Contents", format!("not readable: {err}")),
+            }
+        }
+        report.sections.push(section);
+    }
+    Ok(())
+}
+
+fn describe_bags(bags: Vec<RawBag>, in_encrypted_safe: bool, section: &mut Section, report: &mut Report, depth: usize) -> Res<()> {
+    if depth > 4 {
+        return Err("invalid: PKCS#12 safe contents nested too deeply".into());
+    }
+    for bag in bags {
+        let id = bag.bag_id.as_slice();
+        let name = bag.attrs.friendly_name.as_deref().map(|n| format!(" '{n}'")).unwrap_or_default();
+        check_der_lengths(&bag.value)?;
+        if id == oids::KEY_BAG {
+            if in_encrypted_safe {
+                section.row(format!("Private key{name}"), "protected by the safe's encryption only");
+            } else {
+                section.row(format!("Private key{name}"), "not encrypted");
+                report.finding("high", "Unencrypted private key", format!("The private key{name} is stored without encryption: anyone who reads the file has it."));
+            }
+        } else if id == oids::SHROUDED_KEY_BAG {
+            let description = match pbe::parse_encrypted_pkcs8(&bag.value) {
+                Ok((alg, _)) => format!("encrypted: {}", report.protection(&alg, "A private key")),
+                Err(err) => err,
+            };
+            section.row(format!("Private key{name}"), description);
+        } else if id == oids::CERT_BAG {
+            section.row(format!("Certificate{name}"), if bag.attrs.trusted { "trusted certificate entry (Java attribute)" } else { "certificate bag" });
+        } else if id == oids::SECRET_BAG {
+            let inner = yasna::parse_ber(&bag.value, |r| {
+                r.read_sequence(|r| {
+                    let t = r.next().read_oid()?.components().to_vec();
+                    let v = r.next().read_tagged(Tag::context(0), |r| r.read_der())?;
+                    Ok((t, v))
+                })
+            });
+            let description = match inner {
+                Ok((kind, value)) if kind == oids::SHROUDED_KEY_BAG => {
+                    check_der_lengths(&value)?;
+                    // Java wraps the EncryptedPrivateKeyInfo in an OCTET STRING.
+                    let encrypted = yasna::parse_ber(&value, |r| r.read_bytes()).unwrap_or(value);
+                    match pbe::parse_encrypted_pkcs8(&encrypted) {
+                        Ok((alg, _)) => format!("encrypted: {}", report.protection(&alg, "A secret key")),
+                        Err(err) => err,
+                    }
+                }
+                Ok((kind, _)) => format!("type {}", oids::oid_str(&kind)),
+                Err(err) => format!("malformed secret bag: {err}"),
+            };
+            section.row(format!("Secret{name}"), description);
+        } else if id == oids::CRL_BAG {
+            section.row(format!("CRL{name}"), "CRL bag");
+        } else if id == oids::SAFE_CONTENTS_BAG {
+            describe_bags(read_safe_contents(&bag.value)?, in_encrypted_safe, section, report, depth + 1)?;
+        } else {
+            section.row(format!("Bag{name}"), oids::oid_str(id));
+        }
+    }
+    Ok(())
+}
+
 fn unique_alias(base: &str, used: &mut std::collections::HashSet<String>) -> String {
     let base = if base.trim().is_empty() { "entry" } else { base.trim() };
     let mut alias = base.to_string();
@@ -339,6 +501,19 @@ fn unique_alias(base: &str, used: &mut std::collections::HashSet<String>) -> Str
     }
     used.insert(alias.to_lowercase());
     alias
+}
+
+/// Whether a friendly name is just the certificate's subject written as a distinguished name, as
+/// Java's `X500Principal.getName` writes it: `CN=…,O=…`, with other attributes as dotted numbers.
+fn names_subject(name: &str, der: &[u8]) -> bool {
+    let plain = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+    if x509::parse_certificate(der).is_ok_and(|c| plain(&c.subject) == plain(name)) {
+        return true;
+    }
+    // Escapes and numbered attributes can be written differently from how this app writes them.
+    name.split_once('=').is_some_and(|(attribute, _)| {
+        ["CN", "L", "ST", "O", "OU", "C", "STREET", "DC", "UID"].contains(&attribute) || (attribute.contains('.') && attribute.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    })
 }
 
 fn assemble(c: Collected) -> Res<Vec<KeystoreEntry>> {
@@ -413,26 +588,34 @@ fn assemble(c: Collected) -> Res<Vec<KeystoreEntry>> {
         entries.push(entry::locked_key_pair_entry(&alias, shrouded, &chain, None)?);
     }
 
-    let mut emitted: Vec<&Vec<u8>> = Vec::new();
-    for (i, (der, attrs)) in c.certs.iter().enumerate() {
+    // Certificates stored as trusted entries (Java's attribute) come first: when the same
+    // certificate also completes a key's chain, it is their alias that must survive.
+    let mut order: Vec<usize> = (0..c.certs.len()).collect();
+    order.sort_by_key(|&i| !c.certs[i].1.trusted);
+    let mut emitted: Vec<(&Vec<u8>, Option<&String>)> = Vec::new();
+    for i in order {
+        let (der, attrs) = &c.certs[i];
         if leaf_used[i] {
             continue;
         }
-        // Identical certificates stored more than once become a single entry.
+        // Identical certificates stored more than once become a single entry, except trusted
+        // entries under different names, which Java lists separately.
         let is_some_keys_leaf = c.certs.iter().enumerate().any(|(j, (d, _))| leaf_used[j] && d == der);
-        if emitted.contains(&der) || (is_some_keys_leaf && !attrs.trusted) {
+        let repeated = emitted.iter().any(|(d, name)| *d == der && (!attrs.trusted || *name == attrs.friendly_name.as_ref()));
+        if repeated || (is_some_keys_leaf && !attrs.trusted) {
             continue;
         }
         // A CA certificate that only exists to complete a key's chain is not a separate entry
-        // unless it was explicitly stored as one (friendly name / trusted attribute).
-        if in_chain[i] && attrs.friendly_name.is_none() && !attrs.trusted {
+        // unless it was explicitly stored as one (trusted attribute, or a name of its own). Java
+        // names every chain certificate after its subject, which is not a name of its own.
+        if in_chain[i] && !attrs.trusted && attrs.friendly_name.as_deref().is_none_or(|name| names_subject(name, der)) {
             continue;
         }
         let name =
             attrs.friendly_name.clone().or_else(|| x509::parse_certificate(der).ok().map(|i| x509::cn_of(&i.subject).to_lowercase().replace(' ', "-"))).unwrap_or_else(|| format!("cert-{}", i + 1));
         let alias = unique_alias(&name, &mut used_aliases);
         entries.push(entry::trusted_cert_entry(&alias, der, None)?);
-        emitted.push(der);
+        emitted.push((der, attrs.friendly_name.as_ref()));
     }
 
     for (i, (alg, key, attrs)) in c.secrets.iter().enumerate() {
@@ -757,6 +940,7 @@ mod tests {
             crl_distribution_points: vec![],
             ocsp_urls: vec![],
             ca_issuer_urls: vec![],
+            extra: Default::default(),
         };
         crate::ops::generate_key_pair(&input, None).unwrap()
     }

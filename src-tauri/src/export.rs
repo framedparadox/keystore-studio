@@ -10,6 +10,7 @@ use std::path::Path;
 
 /// Target identifiers accepted by [`export_entry`], with their default file extensions.
 pub const TARGETS: &[(&str, &str)] = &[
+    ("cert_text", "txt"),
     ("cert_pem", "pem"),
     ("cert_der", "cer"),
     ("cert_b64_cer", "cer"),
@@ -26,6 +27,9 @@ pub const TARGETS: &[(&str, &str)] = &[
     ("private_traditional", "key"),
     ("private_pkcs8_encrypted", "key"),
     ("private_openssh", "key"),
+    ("private_ppk", "ppk"),
+    ("private_ppk2", "ppk"),
+    ("private_pvk", "pvk"),
     ("private_jwk", "jwk.json"),
     ("pkcs12", "p12"),
     ("secret_hex", "txt"),
@@ -101,6 +105,17 @@ pub fn render(e: &KeystoreEntry, target: &str, password: Option<&str>) -> Res<(V
             let text = crate::openssh::encode_private_key(&entry::private_key(e)?, &e.alias, password.filter(|p| !p.is_empty()))?;
             (text.into_bytes(), true, if password.is_some_and(|p| !p.is_empty()) { "OpenSSH private key (encrypted)" } else { "OpenSSH private key" }.into())
         }
+        // PuTTY's own format, encrypted when a password is given.
+        "private_ppk" | "private_ppk2" => {
+            let version = if target == "private_ppk" { 3 } else { 2 };
+            let text = crate::ppk::encode(&entry::private_key(e)?, &e.alias, password.filter(|p| !p.is_empty()), version)?;
+            (text.into_bytes(), true, format!("PuTTY private key (PPK version {version}{})", if password.is_some_and(|p| !p.is_empty()) { ", encrypted" } else { "" }))
+        }
+        "private_pvk" => {
+            let protected = password.is_some_and(|p| !p.is_empty());
+            (crate::pvk::encode(&entry::private_key(e)?, password)?, false, if protected { "Microsoft PVK private key (RC4)" } else { "Microsoft PVK private key" }.into())
+        }
+        "cert_text" => (crate::certtext::render_all(&chain()?[..1])?.into_bytes(), true, "Certificate as text (openssl x509 -text style)".into()),
         "private_jwk" => {
             let jwk = with_kid(entry::private_key(e)?.private_jwk()?, &e.alias);
             (serde_json::to_string_pretty(&jwk).unwrap().into_bytes(), true, "JSON Web Key (private)".into())
@@ -197,6 +212,7 @@ mod tests {
             crl_distribution_points: vec![],
             ocsp_urls: vec![],
             ca_issuer_urls: vec![],
+            extra: Default::default(),
         };
         let e = crate::ops::generate_key_pair(&input, None).unwrap();
         for (target, _) in TARGETS.iter().filter(|(t, _)| !t.starts_with("secret")) {

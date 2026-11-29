@@ -3,6 +3,7 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    let _ = keystore_studio_lib::lint::lint(data, "web");
     let _ = keystore_studio_lib::x509::parse_certificate(data);
     let _ = keystore_studio_lib::x509::parse_csr(data);
     let _ = keystore_studio_lib::x509::parse_crl(data, None);

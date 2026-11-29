@@ -11,15 +11,23 @@ use crate::vault::{SecretSummary, VaultState, VaultStatus};
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::{Manager, State};
-
-static E2E_PAGE_LOADED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(windows, target_os = "macos"))]
+use tauri::Manager;
+use tauri::State;
 use zeroize::Zeroize;
 
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest persisted UI state. It holds the open certificates (about 2 KB each) among other things.
+const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
+
+fn e2e_active() -> bool {
+    #[cfg(feature = "e2e")]
+    return crate::e2e_bridge::requested();
+    #[cfg(not(feature = "e2e"))]
+    false
+}
 
 async fn blocking<T, F>(f: F) -> Res<T>
 where
@@ -89,7 +97,8 @@ struct AppInfo {
     data_dir: String,
     platform: String,
     home_dir: String,
-    /// Set by the end-to-end test harness (KEYSTORE_STUDIO_E2E=1) to script file dialogs.
+    /// True only in a build with the `e2e` feature that the test harness started; the page then
+    /// lets the harness script file dialogs. Always false in a shipped build.
     e2e: bool,
 }
 
@@ -100,7 +109,7 @@ fn app_info(paths: State<Arc<AppPaths>>) -> AppInfo {
         data_dir: paths.data_dir.to_string_lossy().into(),
         platform: std::env::consts::OS.into(),
         home_dir: dirs::home_dir().map(|h| h.to_string_lossy().to_string()).unwrap_or_default(),
-        e2e: std::env::var_os("KEYSTORE_STUDIO_E2E").is_some(),
+        e2e: e2e_active(),
     }
 }
 
@@ -119,8 +128,8 @@ async fn save_app_state(paths: State<'_, Arc<AppPaths>>, state: serde_json::Valu
     let path = paths.data_dir.join("state.json");
     blocking(move || {
         let json = serde_json::to_vec_pretty(&state).map_err(util::e)?;
-        if json.len() > 8 * 1024 * 1024 {
-            return Err("application state is unexpectedly large".into());
+        if json.len() > MAX_STATE_BYTES {
+            return Err("the open certificates and settings are too large to remember (over 32 MB); remove some certificates from the Certificates page".into());
         }
         util::write_atomic(&path, &json)
     })
@@ -133,31 +142,36 @@ async fn save_app_state(paths: State<'_, Arc<AppPaths>>, state: serde_json::Valu
 
 #[tauri::command]
 async fn probe_file(path: String) -> Res<FileProbe> {
-    blocking(move || {
-        let meta = std::fs::metadata(&path).map_err(|err| format!("cannot read {path}: {err}"))?;
-        if meta.is_dir() {
-            return Err(format!("{path} is a folder"));
+    blocking(move || probe(path)).await
+}
+
+/// What a file is, for Open and drag and drop.
+fn probe(path: String) -> Res<FileProbe> {
+    let meta = std::fs::metadata(&path).map_err(|err| format!("cannot read {path}: {err}"))?;
+    if meta.is_dir() {
+        return Err(format!("{path} is a folder"));
+    }
+    let mut f = std::fs::File::open(&path).map_err(util::e)?;
+    // Everything that can be opened is read whole: recognising a PKCS#12 or BCFKS store needs the
+    // complete DER structure. Anything larger than that is identified from its beginning.
+    let length = if meta.len() <= MAX_INPUT_BYTES { meta.len() } else { 1024 * 1024 };
+    let mut head = vec![0u8; length as usize];
+    f.read_exact(&mut head).map_err(util::e)?;
+    let name = util::file_name_of(&path);
+    let lower = name.to_ascii_lowercase();
+    let (kind, keystore_format) = if let Some(fmt) = keystore::detect(&head) {
+        ("keystore".to_string(), Some(fmt.name().to_string()))
+    } else if lower.ends_with(".apk") {
+        ("apk".to_string(), None)
+    } else if lower.ends_with(".jar") || lower.ends_with(".war") || lower.ends_with(".ear") {
+        ("jar".to_string(), None)
+    } else {
+        match detect::examine(&head, None) {
+            Ok(r) => (r.kind, None),
+            Err(_) => ("unknown".to_string(), None),
         }
-        let mut f = std::fs::File::open(&path).map_err(util::e)?;
-        let mut head = vec![0u8; meta.len().min(1024 * 1024) as usize];
-        std::io::Read::read_exact(&mut f, &mut head).map_err(util::e)?;
-        let name = util::file_name_of(&path);
-        let lower = name.to_ascii_lowercase();
-        let (kind, keystore_format) = if let Some(fmt) = keystore::detect(&head) {
-            ("keystore".to_string(), Some(fmt.name().to_string()))
-        } else if lower.ends_with(".apk") {
-            ("apk".to_string(), None)
-        } else if lower.ends_with(".jar") || lower.ends_with(".war") || lower.ends_with(".ear") {
-            ("jar".to_string(), None)
-        } else {
-            match detect::examine(&head, None) {
-                Ok(r) => (r.kind, None),
-                Err(_) => ("unknown".to_string(), None),
-            }
-        };
-        Ok(FileProbe { path, name, size: meta.len(), kind, keystore_format })
-    })
-    .await
+    };
+    Ok(FileProbe { path, name, size: meta.len(), kind, keystore_format })
 }
 
 #[tauri::command]
@@ -184,6 +198,9 @@ struct SaveResult {
     format: String,
     byte_length: usize,
     mtime_ms: Option<i64>,
+    /// Describes the file just written; absent when the format has no report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    container: Option<container::Report>,
 }
 
 #[tauri::command]
@@ -200,7 +217,8 @@ async fn save_keystore(mut ks: KeystoreFile, path: String, mut password: String,
         }
         let n = saved?;
         let mtime_ms = keystore::mtime_ms(std::path::Path::new(&path));
-        Ok(SaveResult { name: util::file_name_of(&path), path, format: fmt.name().into(), byte_length: n, mtime_ms })
+        let container = std::fs::read(&path).ok().and_then(|bytes| container::report(&bytes, None).ok());
+        Ok(SaveResult { name: util::file_name_of(&path), path, format: fmt.name().into(), byte_length: n, mtime_ms, container })
     })
     .await
 }
@@ -421,16 +439,36 @@ async fn sign_csr(input: SignCsrInput, ca_entry: KeystoreEntry, paths: State<'_,
     .await
 }
 
+/// Re-issues or cross-signs an existing certificate under a CA.
+#[tauri::command]
+async fn cross_sign(input: CrossSignInput, ca_entry: KeystoreEntry, paths: State<'_, Arc<AppPaths>>) -> Res<SignedCertificateResult> {
+    let (dir, lock) = (paths.data_dir.clone(), paths.data_lock());
+    blocking(move || {
+        let signed = ops::cross_sign(&input, &ca_entry)?;
+        let _guard = lock_data(&lock);
+        record_issuance(&dir, Some(&signed.certificate), ca_entry.certificate_chain.first(), "cross-sign");
+        Ok(signed)
+    })
+    .await
+}
+
 #[tauri::command]
 async fn inspect_csr(data: DataSource) -> Res<CsrInfo> {
     blocking(move || x509::parse_csr(&x509::csr_der_from_bytes(&data.bytes()?)?)).await
 }
 
 #[tauri::command]
-async fn generate_crl(ca_entry: KeystoreEntry, next_update_days: u32, crl_number: u64, revoked_entries: Vec<RevokedCertEntry>, paths: State<'_, Arc<AppPaths>>) -> Res<CrlInfo> {
+async fn generate_crl(
+    ca_entry: KeystoreEntry,
+    next_update_days: u32,
+    crl_number: u64,
+    revoked_entries: Vec<RevokedCertEntry>,
+    signature_hash: Option<String>,
+    paths: State<'_, Arc<AppPaths>>,
+) -> Res<CrlInfo> {
     let (dir, lock) = (paths.data_dir.clone(), paths.data_lock());
     blocking(move || {
-        let crl = ops::generate_crl(&ca_entry, next_update_days, crl_number, &revoked_entries)?;
+        let crl = ops::generate_crl(&ca_entry, next_update_days, crl_number, &revoked_entries, signature_hash.as_deref())?;
         let _guard = lock_data(&lock);
         if let Some(ski) = ca_entry.certificate_chain.first().and_then(|c| c.subject_key_id.as_deref()).filter(|s| !s.is_empty()) {
             let path = dir.join("crl_numbers.json");
@@ -529,6 +567,46 @@ async fn jwt_sign(input: JwtSignInput, signer_entry: KeystoreEntry) -> Res<Strin
 #[tauri::command]
 async fn jwt_verify(token: String, entry: KeystoreEntry) -> Res<JwtVerifyResult> {
     blocking(move || jwt::verify(&token, &entry)).await
+}
+
+/// Verifies a token against a pasted public key, certificate, JWK or JWK set.
+#[tauri::command]
+async fn jwt_verify_key(token: String, key: DataSource) -> Res<JwtVerifyResult> {
+    blocking(move || jwt::verify_with_key(token.trim(), &key.bytes()?)).await
+}
+
+/// What the JWT debugger signs an edited token with.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum JwtKeyInput {
+    Secret { secret: String, base64: bool },
+    Private { data: DataSource, password: Option<String> },
+    Entry { entry: Box<KeystoreEntry> },
+}
+
+#[tauri::command]
+async fn jwt_encode(header_json: String, payload_json: String, key: JwtKeyInput) -> Res<String> {
+    blocking(move || {
+        let signing = match &key {
+            JwtKeyInput::Secret { secret, base64 } => jwt::SigningKey::Secret(jwt::secret_from_text(secret, *base64)?),
+            JwtKeyInput::Private { data, password } => jwt::SigningKey::Private(keys::PrivateKey::from_bytes(&data.bytes()?, password.as_deref())?),
+            JwtKeyInput::Entry { entry } => jwt::SigningKey::Entry(entry),
+        };
+        jwt::encode(&header_json, &payload_json, &signing)
+    })
+    .await
+}
+
+/// Verifies an HS token with a typed shared secret.
+#[tauri::command]
+async fn jwt_verify_secret(token: String, secret: String, base64: bool) -> Res<JwtVerifyResult> {
+    blocking(move || jwt::verify_with_secret(token.trim(), jwt::secret_from_text(&secret, base64)?)).await
+}
+
+/// A throwaway token with a newly made key.
+#[tauri::command]
+async fn jwt_example(algorithm: String) -> Res<JwtExample> {
+    blocking(move || jwt::example(&algorithm)).await
 }
 
 #[tauri::command]
@@ -653,7 +731,7 @@ async fn validate_chain(leaf_pem: String, intermediates_pem: String, anchors_pem
 }
 
 #[tauri::command]
-async fn read_crl(data: DataSource) -> Res<CrlInfo> {
+async fn read_crl(data: DataSource, issuer_pem: Option<String>) -> Res<CrlInfo> {
     blocking(move || {
         let bytes = data.bytes()?;
         let der = if util::looks_textual(&bytes) {
@@ -662,7 +740,23 @@ async fn read_crl(data: DataSource) -> Res<CrlInfo> {
         } else {
             bytes
         };
-        x509::parse_crl(&der, None)
+        let issuer_spki = match issuer_pem.filter(|p| !p.trim().is_empty()) {
+            Some(pem) => Some(x509::cert_summary(&x509::certificates_from_bytes(pem.as_bytes())?.remove(0))?.spki),
+            None => None,
+        };
+        x509::parse_crl(&der, issuer_spki.as_deref())
+    })
+    .await
+}
+
+/// The issuers of a certificate among `pool_pem`, nearest first, as SHA-256 fingerprints. Every
+/// step is checked by signature, not only by name and key identifier.
+#[tauri::command]
+async fn issuer_path(leaf_pem: String, pool_pem: String) -> Res<Vec<String>> {
+    blocking(move || {
+        let leaf = x509::certificates_from_bytes(leaf_pem.as_bytes())?.remove(0);
+        let pool = if pool_pem.trim().is_empty() { vec![] } else { x509::certificates_from_bytes(pool_pem.as_bytes())? };
+        Ok(x509::issuer_path(&leaf, &pool).iter().map(|c| util::colon_hex(&util::sha256(c))).collect())
     })
     .await
 }
@@ -700,9 +794,67 @@ async fn check_ocsp(subject_pem: String, issuer_pem: String, url: Option<String>
     .await
 }
 
+/// Inspects a TLS server. `client_entry` is sent only to a server that asks for a client
+/// certificate, and only for this one call; nothing about it is kept.
 #[tauri::command]
-async fn examine_tls(host: String, port: u16) -> Res<TlsInspectionResult> {
-    blocking(move || tls::inspect(&host, port, 10)).await
+async fn examine_tls(host: String, port: u16, options: Option<tls::TlsOptions>, client_entry: Option<KeystoreEntry>) -> Res<TlsInspectionResult> {
+    blocking(move || {
+        let identity = client_entry.as_ref().map(tls::ClientIdentity::from_entry).transpose()?;
+        tls::inspect_with(&host, port, &options.unwrap_or_default(), identity.as_ref())
+    })
+    .await
+}
+
+/// Expiry, trust and name checks for a list of endpoints, only when asked.
+#[tauri::command]
+async fn check_endpoints(endpoints: Vec<monitor::Endpoint>, trust_anchors_pem: Option<String>) -> Res<Vec<monitor::EndpointCheck>> {
+    blocking(move || monitor::check_all(&endpoints, trust_anchors_pem.as_deref(), 10)).await
+}
+
+/// One protocol version of a TLS configuration scan, so the window can show progress.
+#[tauri::command]
+async fn tls_scan_version(host: String, port: u16, version: String, options: Option<tlsscan::ScanOptions>) -> Res<tlsscan::VersionResult> {
+    blocking(move || tlsscan::scan_version(&host, port, &version, &options.unwrap_or_default())).await
+}
+
+#[tauri::command]
+fn tls_scan_assess(versions: Vec<tlsscan::VersionResult>) -> tlsscan::Assessment {
+    tlsscan::assess(&versions)
+}
+
+#[tauri::command]
+fn tls_scan_cancel(scan_id: u64) {
+    tlsscan::cancel(scan_id);
+}
+
+/// Fetches missing intermediates from the certificate's "CA Issuers" addresses. Goes online only
+/// when asked; the system trust store closes and judges the chain.
+#[tauri::command]
+async fn aia_repair(leaf_pem: String, others_pem: String, allow_private: bool) -> Res<aia::ChainRepair> {
+    blocking(move || aia::repair(&leaf_pem, &others_pem, &tls::system_trust_anchors_pem(), aia::Policy { allow_private })).await
+}
+
+/// Certificate Transparency search at crt.sh: sends the domain to that third party.
+#[tauri::command]
+async fn ct_search(domain: String, include_expired: bool) -> Res<ct::CtSearch> {
+    blocking(move || ct::search(&domain, include_expired)).await
+}
+
+/// TLSA record text for the certificates given. Offline.
+#[tauri::command]
+async fn dns_tlsa(data: DataSource, input: dnsrec::TlsaInput) -> Res<Vec<dnsrec::DnsRecord>> {
+    blocking(move || dnsrec::tlsa(&data.bytes()?, &input)).await
+}
+
+/// CAA record text. Offline.
+#[tauri::command]
+async fn dns_caa(domain: String, entries: Vec<dnsrec::CaaEntry>) -> Res<Vec<dnsrec::DnsRecord>> {
+    blocking(move || dnsrec::caa(&domain, &entries)).await
+}
+
+#[tauri::command]
+async fn resolve_addresses(host: String, port: u16) -> Res<Vec<String>> {
+    blocking(move || tls::resolve_target(&host, port)).await
 }
 
 /// A TCP reachability test, as `Test-NetConnection -Port` (Examine, and the terminal's built-in).
@@ -719,6 +871,123 @@ async fn examine_data(data: DataSource, mut password: Option<String>) -> Res<Det
         result
     })
     .await
+}
+
+// ------------------------------------------------------------------------------------------------
+// Toolbox: offline inspection of keys, certificates and files
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct MatchInput {
+    name: String,
+    data: DataSource,
+    password: Option<String>,
+}
+
+#[tauri::command]
+async fn match_keys(sources: Vec<MatchInput>) -> Res<matcher::MatchResult> {
+    blocking(move || {
+        let mut read = sources.into_iter().map(|s| Ok(matcher::MatchSource { data: s.data.bytes()?, name: s.name, password: s.password })).collect::<Res<Vec<_>>>()?;
+        let result = matcher::compare(&read);
+        read.iter_mut().for_each(|s| s.password.zeroize());
+        result
+    })
+    .await
+}
+
+#[tauri::command]
+async fn parse_asn1(data: DataSource, block: Option<usize>, reveal: Option<bool>) -> Res<asn1::Tree> {
+    blocking(move || asn1::parse(&data.bytes()?, block.unwrap_or(0), reveal.unwrap_or(false))).await
+}
+
+#[tauri::command]
+async fn container_report(data: DataSource, mut password: Option<String>) -> Res<container::Report> {
+    blocking(move || {
+        let result = data.bytes().and_then(|bytes| container::report(&bytes, password.as_deref()));
+        password.zeroize();
+        result
+    })
+    .await
+}
+
+/// Runs the selected checks on every certificate in `data`.
+#[tauri::command]
+async fn lint_certificates(data: DataSource, profile: String) -> Res<Vec<lint::Report>> {
+    blocking(move || lint::lint_all(&data.bytes()?, &profile)).await
+}
+
+/// CMS (S/MIME) encryption to the certificates in `recipients`.
+#[tauri::command]
+async fn cms_encrypt(data: DataSource, recipients: Vec<DataSource>, output_path: String, form: String, options: cmsenc::EncryptOptions) -> Res<cmsenc::FileEncrypted> {
+    blocking(move || {
+        refuse_overwriting_input(&data, &output_path)?;
+        let certs = recipients.iter().map(DataSource::bytes).collect::<Res<Vec<_>>>()?;
+        cmsenc::encrypt_to_file(&data.bytes()?, &certs, &output_path, &form, &options)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn cms_envelope_info(data: DataSource) -> Res<cmsenc::EnvelopeInfo> {
+    blocking(move || cmsenc::inspect(&cmsenc::input_der(&data.bytes()?)?)).await
+}
+
+#[tauri::command]
+async fn cms_decrypt(data: DataSource, signer_entry: KeystoreEntry, output_path: String) -> Res<cmsenc::FileDecrypted> {
+    blocking(move || {
+        refuse_overwriting_input(&data, &output_path)?;
+        cmsenc::decrypt_to_file(&data.bytes()?, &signer_entry, &output_path)
+    })
+    .await
+}
+
+/// Writing a result over the file it was made from would destroy the original.
+fn refuse_overwriting_input(data: &DataSource, output: &str) -> Res<()> {
+    let same = data.path.as_deref().is_some_and(|input| matches!((std::fs::canonicalize(input), std::fs::canonicalize(output)), (Ok(a), Ok(b)) if a == b));
+    if same { Err("choose an output file other than the input file".into()) } else { Ok(()) }
+}
+
+/// The operating system's certificate stores. Reading only; private keys are never touched.
+#[tauri::command]
+async fn os_cert_stores() -> Res<Vec<osstore::Store>> {
+    blocking(|| Ok(osstore::list())).await
+}
+
+#[tauri::command]
+async fn os_cert_store(id: String) -> Res<osstore::StoreContents> {
+    blocking(move || osstore::read(&id)).await
+}
+
+/// APK or Authenticode signature verification. Nothing is signed and no trust decision is made.
+#[tauri::command]
+async fn verify_app_signature(path: String) -> Res<apk::AppReport> {
+    blocking(move || apk::verify_app(&path)).await
+}
+
+#[tauri::command]
+async fn jar_verify(path: String, tsa_trust_pem: Option<String>) -> Res<jarverify::Verification> {
+    blocking(move || jarverify::verify(&path, tsa_trust_pem.as_deref().filter(|p| !p.trim().is_empty()))).await
+}
+
+#[tauri::command]
+async fn file_digests(path: String) -> Res<filesign::Digests> {
+    blocking(move || filesign::digests(&path)).await
+}
+
+/// A detached signature over a file with the key of a keystore entry.
+#[tauri::command]
+async fn file_sign(input_path: String, output_path: String, signer_entry: KeystoreEntry, hash: String, pss: bool, base64: bool) -> Res<filesign::Signed> {
+    blocking(move || filesign::sign(&input_path, &output_path, &entry::private_key(&signer_entry)?, &hash, pss, base64)).await
+}
+
+#[tauri::command]
+async fn file_verify(input_path: String, signature: DataSource, key: DataSource, hash: String, pss: bool) -> Res<filesign::Verified> {
+    blocking(move || filesign::verify(&input_path, &signature.bytes()?, &key.bytes()?, &hash, pss)).await
+}
+
+#[tauri::command]
+async fn template_from_certificate(data: DataSource) -> Res<templates::FromCertificate> {
+    blocking(move || templates::from_certificate(&data.bytes()?)).await
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -887,162 +1156,22 @@ async fn tool_status(overrides: Option<std::collections::HashMap<String, String>
     tauri::async_runtime::spawn_blocking(move || tools::status(&overrides)).await.unwrap_or_default()
 }
 
-/// Localhost JavaScript bridge used by `e2e/eval-drive.mjs`.
-///
-/// Started only when `KEYSTORE_STUDIO_E2E` is set (the same switch that lets the harness script file
-/// dialogs). It binds `127.0.0.1` and writes the port to `e2e.port` in the data directory.
-/// Each connection carries length-prefixed UTF-8 frames: a script in, a JSON value out.
-fn start_e2e_bridge(app: tauri::AppHandle, data_dir: std::path::PathBuf) {
-    std::thread::spawn(move || {
-        if let Err(err) = e2e_listen(app, &data_dir) {
-            eprintln!("e2e bridge: {err}");
-        }
-    });
-}
-
-fn e2e_listen(app: tauri::AppHandle, data_dir: &std::path::Path) -> Result<(), String> {
-    std::fs::create_dir_all(data_dir).map_err(|err| err.to_string())?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
-    let port = listener.local_addr().map_err(|err| err.to_string())?.port();
-    e2e_wait_ready(&app, data_dir)?;
-    std::fs::write(data_dir.join("e2e.port"), port.to_string()).map_err(|err| err.to_string())?;
-    eprintln!("e2e bridge listening on 127.0.0.1:{port}");
-    for conn in listener.incoming() {
-        let mut conn = match conn {
-            Ok(conn) => conn,
-            Err(err) => {
-                eprintln!("e2e bridge accept: {err}");
-                continue;
-            }
-        };
-        let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(60)));
-        let _ = conn.set_write_timeout(Some(std::time::Duration::from_secs(60)));
-        while let Ok(script) = e2e_read_frame(&mut conn) {
-            let result = e2e_eval(&app, script).unwrap_or_else(|err| serde_json::json!({ "__e2eError": err }).to_string());
-            if e2e_write_frame(&mut conn, &result).is_err() {
-                break;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn e2e_read_frame(conn: &mut std::net::TcpStream) -> Result<String, String> {
-    let mut len_buf = [0u8; 4];
-    conn.read_exact(&mut len_buf).map_err(|err| err.to_string())?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > 1_000_000 {
-        return Err("script is too large".into());
-    }
-    let mut buf = vec![0u8; len];
-    conn.read_exact(&mut buf).map_err(|err| err.to_string())?;
-    String::from_utf8(buf).map_err(|err| err.to_string())
-}
-
-fn e2e_write_frame(conn: &mut std::net::TcpStream, body: &str) -> Result<(), String> {
-    let bytes = body.as_bytes();
-    conn.write_all(&(bytes.len() as u32).to_be_bytes()).map_err(|err| err.to_string())?;
-    conn.write_all(bytes).map_err(|err| err.to_string())?;
-    Ok(())
-}
-
-enum EvalWait {
-    Gone,
-    Late,
-}
-
-const READINESS_HINT: &str = "the page never ran the readiness script. Build with the `custom-protocol` \
-feature so the window serves the embedded frontend (cargo build --features custom-protocol, or \
-`pnpm tauri build --debug`); without it the webview loads devUrl and stays blank unless `pnpm dev` is running.";
-
-/// Waits until the webview reports that the page finished loading, then confirms the document is
-/// actually able to run scripts. The event alone is not proof: when the window never reaches the
-/// foreground, macOS can withhold it even though the page is fine, so a missing event is reported
-/// but not treated as fatal until the document itself fails to answer.
-fn e2e_wait_ready(app: &tauri::AppHandle, _data_dir: &std::path::Path) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !E2E_PAGE_LOADED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    if !E2E_PAGE_LOADED.load(Ordering::SeqCst) {
-        eprintln!("e2e bridge: no page load event yet; asking the document directly");
-    }
-    match e2e_eval_once(app, "return document.readyState".into(), std::time::Duration::from_secs(10))? {
-        Ok(value) if value.contains("complete") || value.contains("interactive") => Ok(()),
-        Ok(value) => Err(format!("the page answered unexpectedly: {value}")),
-        // By far the most common cause: the binary was built without the `custom-protocol`
-        // feature, so the webview is pointed at devUrl (the Vite server) instead of the embedded
-        // frontend. With nothing serving that URL the page never loads and no script ever runs.
-        Err(EvalWait::Gone) => Err(READINESS_HINT.into()),
-        Err(EvalWait::Late) => Err(READINESS_HINT.into()),
-    }
-}
-
-fn e2e_eval(app: &tauri::AppHandle, script: String) -> Result<String, String> {
-    match e2e_eval_once(app, script, std::time::Duration::from_secs(90))? {
-        Ok(value) => Ok(value),
-        Err(EvalWait::Gone) => Err("the page dropped the script".into()),
-        Err(EvalWait::Late) => Err("the page did not answer within 90s".into()),
-    }
-}
-
-fn e2e_eval_once(app: &tauri::AppHandle, script: String, timeout: std::time::Duration) -> Result<Result<String, EvalWait>, String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    // Native evaluateJavaScript compiles this string itself. Calling eval() from the page would
-    // be refused by the CSP (`script-src 'self'`), so the script is spliced in directly.
-    // Synchronous on purpose. WKWebView's completion handler does not resolve a Promise, so an
-    // async wrapper would report null and let the driver race ahead of the script.
-    let wrapped =
-        format!("(() => {{ try {{ const __v = (() => {{\n{script}\n}})(); return __v === undefined ? null : __v; }} catch (e) {{ return {{ __e2eError: String((e && e.message) || e) }}; }} }})()");
-    let window_app = app.clone();
-    let tx_fail = tx.clone();
-    app.run_on_main_thread(move || {
-        let Some(window) = window_app.get_webview_window("main") else {
-            let _ = tx.send(r#"{"__e2eError":"the main window is not open"}"#.to_string());
-            return;
-        };
-        if let Err(err) = window.eval_with_callback(wrapped, move |result| {
-            let _ = tx.send(if result.is_empty() { "null".into() } else { result });
-        }) {
-            let _ = tx_fail.send(serde_json::json!({ "__e2eError": format!("eval failed: {err}") }).to_string());
-        }
-    })
-    .map_err(|err| err.to_string())?;
-    match rx.recv_timeout(timeout) {
-        Ok(value) => Ok(Ok(value)),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(Err(EvalWait::Late)),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Err(EvalWait::Gone)),
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = std::env::var_os("KEYSTORE_STUDIO_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(VaultState::default_dir);
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "e2e")]
+    let builder = crate::e2e_bridge::install(builder, data_dir.clone());
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(VaultState::new(data_dir.clone())))
         .manage(Arc::new(AppPaths { data_dir: data_dir.clone(), data_files: Arc::default() }))
-        .on_page_load(|_, payload| {
-            if std::env::var_os("KEYSTORE_STUDIO_E2E").is_none() {
-                return;
-            }
-            let url = payload.url().to_string();
-            // The window finishes about:blank before the embedded page. Evaluating during that
-            // gap is cancelled by the real navigation, so only the app document counts.
-            if payload.event() == tauri::webview::PageLoadEvent::Finished && !url.starts_with("about:") {
-                E2E_PAGE_LOADED.store(true, Ordering::SeqCst);
-                eprintln!("e2e page ready {url}");
-            }
-        })
-        .setup(move |app| {
-            if std::env::var_os("KEYSTORE_STUDIO_E2E").is_some() {
-                start_e2e_bridge(app.handle().clone(), data_dir.clone());
-            }
+        .setup(move |_app| {
             // Windows only: show just the app logo in the title bar, without the title text.
             // macOS: same, so only the traffic lights remain.
             #[cfg(any(windows, target_os = "macos"))]
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = _app.get_webview_window("main") {
                 let _ = window.set_title("");
             }
             Ok(())
@@ -1073,6 +1202,7 @@ pub fn run() {
             convert_truststore,
             entries_to_pem,
             sign_csr,
+            cross_sign,
             inspect_csr,
             generate_crl,
             ca_next_crl_number,
@@ -1080,6 +1210,7 @@ pub fn run() {
             ledger_search,
             ledger_delete,
             validate_chain,
+            issuer_path,
             system_trust_anchors,
             check_ocsp,
             check_revocation,
@@ -1087,11 +1218,39 @@ pub fn run() {
             cms_verify,
             jwt_sign,
             jwt_verify,
+            jwt_verify_key,
+            jwt_encode,
+            jwt_verify_secret,
+            jwt_example,
             dh_params,
             jar_sign,
             examine_tls,
+            resolve_addresses,
+            check_endpoints,
+            tls_scan_version,
+            tls_scan_assess,
+            tls_scan_cancel,
+            aia_repair,
+            ct_search,
+            dns_tlsa,
+            dns_caa,
             test_connection,
             examine_data,
+            match_keys,
+            parse_asn1,
+            container_report,
+            lint_certificates,
+            cms_encrypt,
+            cms_envelope_info,
+            cms_decrypt,
+            os_cert_stores,
+            os_cert_store,
+            verify_app_signature,
+            jar_verify,
+            file_digests,
+            file_sign,
+            file_verify,
+            template_from_certificate,
             write_text_file,
             read_text_file,
             vault_status,
@@ -1110,4 +1269,23 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Keystore Studio");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_keystore_over_one_mebibyte_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = entry::secret_key_entry("big", "HmacSHA256", &vec![7u8; 1_500_000], None);
+        let ks = KeystoreFile { entries: vec![big], ..Default::default() };
+        for (format, name) in [(keystore::Format::Pkcs12, "big.p12"), (keystore::Format::Bcfks, "big.bcfks")] {
+            let path = dir.path().join(name);
+            keystore::save(&ks, path.to_str().unwrap(), "probe-password", format).unwrap();
+            assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
+            let found = probe(path.to_string_lossy().into_owned()).unwrap();
+            assert_eq!((found.kind.as_str(), found.keystore_format.as_deref()), ("keystore", Some(format.name())), "{name}");
+        }
+    }
 }

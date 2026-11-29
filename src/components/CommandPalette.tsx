@@ -1,14 +1,30 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import { EyeOff, FileBadge, FilePlus2, FolderArchive, FolderOpen, KeyRound, LifeBuoy, Lock, Moon, Redo2, Save, Search, Sun, TerminalSquare, Undo2, X } from "lucide-react";
+import { Briefcase, EyeOff, FileBadge, FilePlus2, FileSignature, FolderArchive, FolderOpen, Globe, KeyRound, LifeBuoy, Lock, Moon, Redo2, Save, Search, Sun, TerminalSquare, Undo2, X } from "lucide-react";
 import { useStore } from "../state/store";
 import { CONVERTER_ICONS, NAV_GROUPS, PAGE_TITLES } from "./Sidebar";
 import { CONVERTERS } from "../lib/convert";
+import { TOOLBOX_TOOLS } from "../lib/toolbox";
+import type { ExamineMode } from "../lib/inspect";
+import type { SigningToolId } from "../lib/signing";
 import { useTerminal } from "./Terminal";
 import { cnOf, CERTIFICATE_ROLE_LABEL, certificateRole } from "../lib/keystore";
 import { resolveTheme } from "../lib/theme";
 import { showSettingsSection, type SectionId } from "../views/SettingsView";
 import { shortcutLabel } from "../lib/platform";
+
+const EXAMINE_COMMANDS: [ExamineMode, string, string][] = [
+  ["tls", "TLS server", "SNI, STARTTLS, client certificate, private roots"],
+  ["endpoints", "Endpoint expiry check", "A saved list of servers, checked on request"],
+  ["scan", "TLS configuration scan", "Protocol versions and cipher suites one server accepts"],
+  ["ct", "Certificate Transparency search", "Certificates logged for a domain (asks crt.sh)"],
+  ["connection", "Connection test", "Can this port be reached?"],
+];
+
+const SIGNING_COMMANDS: [SigningToolId, string, string][] = [
+  ["encrypt", "Encrypt or decrypt (CMS)", "S/MIME and openssl cms: encrypt to certificates, decrypt with a key"],
+  ["reissue", "Re-issue or cross-sign a certificate", "The same name, key and extensions under another CA"],
+];
 
 interface Command {
   id: string;
@@ -58,7 +74,31 @@ export const CommandPalette: React.FC<{ open: boolean; onClose: () => void }> = 
         group: "Pages",
         icon: item.icon,
         run: () => store.setTab(item.id),
-        hint: `Ctrl+${item.shortcut}`,
+        hint: item.shortcut ? `Ctrl+${item.shortcut}` : undefined,
+      })),
+      ...EXAMINE_COMMANDS.map(([mode, label, hint]) => ({
+        id: `examine-${mode}`,
+        label: `Examine: ${label}`,
+        hint,
+        group: "Examine",
+        icon: Globe,
+        run: () => store.openExamine(mode),
+      })),
+      ...SIGNING_COMMANDS.map(([tool, label, hint]) => ({
+        id: `signing-${tool}`,
+        label: `CA & Signing: ${label}`,
+        hint,
+        group: "CA & Signing",
+        icon: FileSignature,
+        run: () => store.openSigning(tool),
+      })),
+      ...TOOLBOX_TOOLS.map((t) => ({
+        id: `toolbox-${t.id}`,
+        label: `Toolbox: ${t.title}`,
+        hint: t.short,
+        group: "Toolbox",
+        icon: Briefcase,
+        run: () => store.openToolbox(t.id),
       })),
       ...([
         ["help", "Help", LifeBuoy],
@@ -121,7 +161,7 @@ export const CommandPalette: React.FC<{ open: boolean; onClose: () => void }> = 
   const filtered = useMemo(() => {
     const s = q.trim().toLowerCase();
     const base = commands.filter((c) => !c.disabled);
-    if (!s) return base.filter((c) => c.group !== "Entries").slice(0, 40);
+    if (!s) return base.filter((c) => c.group !== "Entries").slice(0, 60);
     return base.filter((c) => c.label.toLowerCase().includes(s) || (c.hint ?? "").toLowerCase().includes(s)).slice(0, 60);
   }, [commands, q]);
 

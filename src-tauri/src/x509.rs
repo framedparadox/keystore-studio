@@ -2,7 +2,7 @@
 //! builders for certificates, PKCS#10 requests and v2 CRLs signed with real keys.
 
 use crate::keys::{self, PrivateKey, SigAlg};
-use crate::model::{CertificateInfo, CrlInfo, CsrInfo, RevokedCertEntry, X509ExtensionInfo};
+use crate::model::{CertificateInfo, CrlInfo, CsrInfo, RevokedCertEntry, SctInfo, X509ExtensionInfo};
 use crate::oids::{self, oid};
 use crate::util::*;
 use x509_parser::prelude::*;
@@ -235,10 +235,52 @@ pub enum San {
     Ip(std::net::IpAddr),
     Email(String),
     Uri(String),
+    /// A directory name, as its DER and as written.
+    Directory {
+        der: Vec<u8>,
+        text: String,
+    },
+    /// An otherName: its type and its DER value, and how it was written.
+    Other {
+        oid: Vec<u64>,
+        value: Vec<u8>,
+        text: String,
+    },
+}
+
+/// The Microsoft user principal name, the otherName a smart card logon certificate carries.
+const UPN: &[u64] = &[1, 3, 6, 1, 4, 1, 311, 20, 2, 3];
+
+/// `otherName:<oid>;UTF8:<text>` (also `IA5:` and `DER:<hex>`), as OpenSSL writes it.
+fn parse_other_name(value: &str) -> Res<San> {
+    let help = "write an otherName as otherName:1.3.6.1.4.1.311.20.2.3;UTF8:user@example.com (UTF8, IA5 or DER:hex)";
+    let (id, rest) = value.split_once(';').ok_or(help)?;
+    let (kind, text) = rest.split_once(':').ok_or(help)?;
+    let oid = crate::issueext::parse_oid(id)?;
+    if text.is_empty() || text.len() > 4096 {
+        return Err(help.into());
+    }
+    let value = match kind.trim().to_ascii_uppercase().as_str() {
+        "UTF8" | "UTF8STRING" => yasna::construct_der(|w| w.write_utf8_string(text)),
+        "IA5" | "IA5STRING" if text.is_ascii() => yasna::construct_der(|w| w.write_ia5_string(text)),
+        "DER" => crate::issueext::parse_der_hex(text)?,
+        _ => return Err(help.into()),
+    };
+    Ok(San::Other { text: format!("{};{}:{text}", oids::oid_str(&oid), kind.trim().to_ascii_uppercase()), oid, value })
 }
 
 pub fn parse_san(input: &str) -> Res<San> {
     let s = input.trim();
+    if let Some((prefix, rest)) = s.split_once(':') {
+        let rest = rest.trim();
+        match prefix.to_ascii_lowercase().as_str() {
+            "othername" => return parse_other_name(rest),
+            "upn" if !rest.is_empty() => return parse_other_name(&format!("{};UTF8:{rest}", oids::oid_str(UPN))),
+            "dirname" => return Ok(San::Directory { der: encode_dn(&parse_dn(rest)?), text: rest.to_string() }),
+            "rid" => return Err(format!("'{s}' cannot be entered as a name: DNS, IP, email, URI, dirName, otherName and upn names can be written")),
+            _ => {}
+        }
+    }
     let (kind, value) = match s.split_once(':') {
         Some((k, v)) if matches!(k.to_ascii_lowercase().as_str(), "dns" | "ip" | "email" | "uri" | "rfc822") => (k.to_ascii_lowercase(), v.trim()),
         _ => (String::new(), s),
@@ -280,6 +322,8 @@ pub fn san_to_string(san: &San) -> String {
         San::Ip(v) => format!("IP:{v}"),
         San::Email(v) => format!("email:{v}"),
         San::Uri(v) => format!("URI:{v}"),
+        San::Directory { text, .. } => format!("dirName:{text}"),
+        San::Other { text, .. } => format!("otherName:{text}"),
     }
 }
 
@@ -372,6 +416,14 @@ pub fn ext_subject_alt_name(sans: &[San]) -> Option<Extension> {
                     San::Email(v) => w.next().write_tagged_implicit(Tag::context(1), |w| w.write_ia5_string(v)),
                     San::Dns(v) => w.next().write_tagged_implicit(Tag::context(2), |w| w.write_ia5_string(v)),
                     San::Uri(v) => w.next().write_tagged_implicit(Tag::context(6), |w| w.write_ia5_string(v)),
+                    // A Name is a CHOICE, so its tag is explicit.
+                    San::Directory { der, .. } => w.next().write_tagged(Tag::context(4), |w| w.write_der(der)),
+                    San::Other { oid: id, value, .. } => w.next().write_tagged_implicit(Tag::context(0), |w| {
+                        w.write_sequence(|w| {
+                            w.next().write_oid(&oid(id));
+                            w.next().write_tagged(Tag::context(0), |w| w.write_der(value));
+                        })
+                    }),
                     San::Ip(ip) => {
                         let bytes = match ip {
                             std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
@@ -516,12 +568,21 @@ fn sign_structure(tbs: &[u8], signer: &Signer) -> Res<Vec<u8>> {
 }
 
 /// Builds and signs an X.509 v3 certificate. Adds SKI and AKI automatically.
-pub fn build_certificate(mut t: CertTemplate, signer: &Signer) -> Res<Vec<u8>> {
+pub fn build_certificate(t: CertTemplate, signer: &Signer) -> Res<Vec<u8>> {
+    build_certificate_keeping_ski(t, signer, None)
+}
+
+/// [`build_certificate`], with the subject key identifier given instead of computed: a re-issued or
+/// cross-signed certificate keeps the identifier its subject already goes by.
+pub fn build_certificate_keeping_ski(mut t: CertTemplate, signer: &Signer, ski: Option<Vec<u8>>) -> Res<Vec<u8>> {
     if t.not_after <= t.not_before {
         return Err("validity must be at least one day".into());
     }
     let (issuer_der, aki) = signer.issuer_name_and_keyid(&t.subject_der, &t.spki_der)?;
-    let ski = key_identifier(&t.spki_der)?;
+    let ski = match ski {
+        Some(ski) => ski,
+        None => key_identifier(&t.spki_der)?,
+    };
     t.extensions.retain(|e| e.oid != oids::EXT_SUBJECT_KEY_ID && e.oid != oids::EXT_AUTHORITY_KEY_ID);
     t.extensions.push(ext_subject_key_id(&ski));
     t.extensions.push(ext_authority_key_id(&aki));
@@ -545,6 +606,15 @@ pub fn build_certificate(mut t: CertTemplate, signer: &Signer) -> Res<Vec<u8>> {
 
 /// Builds a PKCS#10 certificate signing request.
 pub fn build_csr(subject_der: &[u8], key: &PrivateKey, sig_alg: SigAlg, extensions: &[Extension]) -> Res<Vec<u8>> {
+    build_csr_with_challenge(subject_der, key, sig_alg, extensions, None)
+}
+
+/// [`build_csr`], with the PKCS#9 `challengePassword` attribute some CAs ask for. The password is
+/// written into the request in clear text.
+pub fn build_csr_with_challenge(subject_der: &[u8], key: &PrivateKey, sig_alg: SigAlg, extensions: &[Extension], challenge: Option<&str>) -> Res<Vec<u8>> {
+    if challenge.is_some_and(|c| c.chars().count() > 255) {
+        return Err("a challenge password may be at most 255 characters".into());
+    }
     let spki = key.public_key_der()?;
     let info = yasna::construct_der(|w| {
         w.write_sequence(|w| {
@@ -552,7 +622,13 @@ pub fn build_csr(subject_der: &[u8], key: &PrivateKey, sig_alg: SigAlg, extensio
             w.next().write_der(subject_der);
             w.next().write_der(&spki);
             w.next().write_tagged_implicit(Tag::context(0), |w| {
-                w.write_set(|w| {
+                w.write_set_of(|w| {
+                    if let Some(challenge) = challenge.filter(|c| !c.is_empty()) {
+                        w.next().write_sequence(|w| {
+                            w.next().write_oid(&oid(oids::CHALLENGE_PASSWORD));
+                            w.next().write_set(|w| w.next().write_utf8string(challenge));
+                        });
+                    }
                     if !extensions.is_empty() {
                         w.next().write_sequence(|w| {
                             w.next().write_oid(&oid(oids::EXTENSION_REQUEST));
@@ -662,8 +738,34 @@ pub fn build_crl(signer: &Signer, this_update: i64, next_update: i64, crl_number
 // Parsing
 // =============================================================================================
 
+/// The extensions of a certificate that a replacement for it should carry unchanged: all of them,
+/// including ones this app does not understand, because dropping a name constraint or a policy
+/// widens what the new certificate may do. Left out are the key identifiers (rebuilt for the new
+/// signature) and the Certificate Transparency entries that belong to one certificate only.
+pub fn copyable_extensions(der: &[u8]) -> Res<Vec<Extension>> {
+    let (_, cert) = X509Certificate::from_der(der).map_err(|err| format!("not a valid X.509 certificate: {err}"))?;
+    let skip = [oids::EXT_SUBJECT_KEY_ID, oids::EXT_AUTHORITY_KEY_ID, oids::EXT_SCT_LIST, oids::EXT_CT_POISON];
+    Ok(cert.extensions().iter().map(|x| Extension { oid: arcs_of(&x.oid), critical: x.critical, value: x.value.to_vec() }).filter(|x| !skip.contains(&x.oid.as_slice())).collect())
+}
+
 fn arcs_of(oid: &x509_parser::der_parser::oid::Oid) -> Vec<u64> {
     oid.iter().map(|i| i.collect()).unwrap_or_default()
+}
+
+/// A name constraint. An IP subtree holds an address followed by a mask: shown as CIDR when the
+/// mask is a prefix, which is how the issuance forms take it.
+fn subtree_to_string(gn: &GeneralName) -> String {
+    let GeneralName::IPAddress(b) = gn else { return general_name_to_string(gn) };
+    let (address, mask) = b.split_at(b.len() / 2);
+    let ip = |b: &[u8]| match b.len() {
+        4 => <[u8; 4]>::try_from(b).ok().map(std::net::IpAddr::from),
+        16 => <[u8; 16]>::try_from(b).ok().map(std::net::IpAddr::from),
+        _ => None,
+    };
+    let (Some(address), Some(mask_ip)) = (ip(address), ip(mask)) else { return general_name_to_string(gn) };
+    let bits: u32 = mask.iter().map(|m| m.count_ones()).sum();
+    let leading = mask.iter().position(|&m| m != 0xff).map_or(mask.len() as u32 * 8, |i| i as u32 * 8 + mask[i].leading_ones());
+    if leading == bits { format!("IP:{address}/{leading}") } else { format!("IP:{address}/{mask_ip}") }
 }
 
 fn general_name_to_string(gn: &GeneralName) -> String {
@@ -681,9 +783,30 @@ fn general_name_to_string(gn: &GeneralName) -> String {
         },
         GeneralName::DirectoryName(n) => format!("DirName:{}", name_to_string(n)),
         GeneralName::RegisteredID(o) => format!("RID:{o}"),
-        GeneralName::OtherName(o, _) => format!("othername:{o}"),
+        GeneralName::OtherName(o, value) => match other_name_text(value) {
+            Some(text) => format!("othername:{o}:{text}"),
+            None => format!("othername:{o}"),
+        },
         other => format!("{other:?}"),
     }
+}
+
+/// The text of an otherName value that is a UTF8String or IA5String under its `[0]` tag.
+fn other_name_text(value: &[u8]) -> Option<String> {
+    check_der_lengths(value).ok()?;
+    yasna::parse_der(value, |r| {
+        r.read_tagged(Tag::context(0), |r| {
+            let der = r.read_der()?;
+            Ok(der)
+        })
+    })
+    .ok()
+    .and_then(|inner| match inner.first() {
+        Some(0x0C) => yasna::parse_der(&inner, |r| r.read_utf8string()).ok(),
+        Some(0x16) => yasna::parse_der(&inner, |r| r.read_ia5_string()).ok(),
+        _ => None,
+    })
+    .filter(|t| !t.chars().any(char::is_control))
 }
 
 fn key_usage_names(ku: &KeyUsage) -> Vec<String> {
@@ -791,6 +914,7 @@ fn eku_names(eku: &ExtendedKeyUsage) -> Vec<String> {
 
 fn describe_extension(ext: &X509Extension) -> X509ExtensionInfo {
     let arcs = arcs_of(&ext.oid);
+    let mut scts = Vec::new();
     let value = match ext.parsed_extension() {
         ParsedExtension::BasicConstraints(bc) => {
             if bc.ca {
@@ -843,26 +967,79 @@ fn describe_extension(ext: &X509Extension) -> X509ExtensionInfo {
             })
             .collect::<Vec<_>>()
             .join(", "),
-        ParsedExtension::CertificatePolicies(policies) => policies.iter().map(|p| oids::oid_str(&arcs_of(&p.policy_id))).collect::<Vec<_>>().join(", "),
+        ParsedExtension::CertificatePolicies(policies) => policies
+            .iter()
+            .map(|p| {
+                let cps: Vec<String> = p
+                    .policy_qualifiers
+                    .iter()
+                    .flatten()
+                    .filter(|q| arcs_of(&q.policy_qualifier_id) == [1, 3, 6, 1, 5, 5, 7, 2, 1])
+                    .filter_map(|q| yasna::parse_der(q.qualifier, |r| r.read_ia5_string()).ok())
+                    .collect();
+                let id = oids::oid_str(&arcs_of(&p.policy_id));
+                if cps.is_empty() { id } else { format!("{id} (CPS: {})", cps.join(" ")) }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
         ParsedExtension::CRLNumber(n) => n.to_string(),
         ParsedExtension::ReasonCode(r) => reason_name(r.0).to_string(),
         ParsedExtension::NSCertType(t) => format!("{t}"),
         ParsedExtension::NsCertComment(c) => c.to_string(),
-        ParsedExtension::SCT(scts) => format!("{} signed certificate timestamp(s)", scts.len()),
+        ParsedExtension::SCT(list) => {
+            scts = list.iter().map(sct_info).collect();
+            format!("{} signed certificate timestamp(s): {}", scts.len(), scts.iter().map(|s| format!("log {} at {}", s.log_id_base64, s.timestamp)).collect::<Vec<_>>().join("; "))
+        }
         ParsedExtension::NameConstraints(nc) => {
-            let fmt = |subtrees: &Option<Vec<GeneralSubtree>>| subtrees.as_ref().map(|s| s.iter().map(|t| general_name_to_string(&t.base)).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            let fmt = |subtrees: &Option<Vec<GeneralSubtree>>| subtrees.as_ref().map(|s| s.iter().map(|t| subtree_to_string(&t.base)).collect::<Vec<_>>().join(", ")).unwrap_or_default();
             format!("Permitted: [{}] Excluded: [{}]", fmt(&nc.permitted_subtrees), fmt(&nc.excluded_subtrees))
         }
+        _ if arcs == crate::issueext::EXT_TLS_FEATURE && check_der_lengths(ext.value).is_ok() => match yasna::parse_der(ext.value, |r| r.collect_sequence_of(|r| r.read_u64())) {
+            Ok(features) => features
+                .iter()
+                .map(|f| match f {
+                    5 => "status_request (OCSP must-staple)".to_string(),
+                    17 => "status_request_v2".to_string(),
+                    n => format!("TLS extension {n}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            Err(_) => colon_hex(ext.value),
+        },
         _ => {
             let shown = &ext.value[..ext.value.len().min(48)];
             format!("{}{}", colon_hex(shown), if ext.value.len() > 48 { "…" } else { "" })
         }
     };
-    X509ExtensionInfo { oid: oids::oid_str(&arcs), name: oids::extension_name(&arcs).to_string(), critical: ext.critical, value }
+    X509ExtensionInfo { oid: oids::oid_str(&arcs), name: oids::extension_name(&arcs).to_string(), critical: ext.critical, value, scts }
+}
+
+fn sct_info(sct: &SignedCertificateTimestamp) -> SctInfo {
+    let millis = sct.timestamp;
+    // "2024-01-02 03:04:05 UTC" with the milliseconds put back.
+    let seconds = i64::try_from(millis / 1000).unwrap_or(i64::MAX).min(253_402_300_799);
+    let timestamp = fmt_ts(seconds).replace(" UTC", &format!(".{:03} UTC", millis % 1000));
+    // TLS 1.2 SignatureAndHashAlgorithm (RFC 5246 §7.4.1.4.1).
+    let signature_algorithm = match (sct.signature.hash_alg_id, sct.signature.sign_alg_id) {
+        (4, 3) => "ecdsa-with-SHA256".to_string(),
+        (4, 1) => "sha256WithRSAEncryption".to_string(),
+        (5, 3) => "ecdsa-with-SHA384".to_string(),
+        (6, 3) => "ecdsa-with-SHA512".to_string(),
+        (hash, signature) => format!("hash {hash}, signature {signature}"),
+    };
+    SctInfo {
+        version: u16::from(sct.version.0) + 1,
+        log_id: colon_hex(sct.id.key_id),
+        log_id_base64: b64(sct.id.key_id),
+        timestamp,
+        signature_algorithm,
+        signature: colon_hex(sct.signature.data),
+        extensions: hex::encode_upper(sct.extensions.0),
+    }
 }
 
 /// One DER element with the given tag byte.
-fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+pub(crate) fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     if content.len() < 0x80 {
         out.push(content.len() as u8);
@@ -944,6 +1121,7 @@ pub fn parse_certificate(der: &[u8]) -> Res<CertificateInfo> {
         sha256_fingerprint: colon_hex(&sha256(der)),
         sha1_fingerprint: colon_hex(&sha1(der)),
         spki_sha256: colon_hex(&sha256(spki)),
+        key_weaknesses: crate::weakkey::check_spki(spki).into_iter().map(|w| format!("{}: {}", w.title, w.detail)).collect(),
         pem: to_pem("CERTIFICATE", der),
         ..Default::default()
     };
@@ -988,7 +1166,11 @@ pub fn parse_certificate(der: &[u8]) -> Res<CertificateInfo> {
     }
     // v1 certificates have no BasicConstraints; treat self-signed v1 roots as CAs.
     let same_name = cert.subject().as_raw() == cert.issuer().as_raw();
-    info.self_signed = same_name && verify_certificate_signature(der, spki).unwrap_or(false);
+    let self_signature = same_name.then(|| verify_certificate_signature(der, spki));
+    info.self_signed = matches!(self_signature, Some(Ok(true)));
+    // An authority key id naming another key means another key signed it: self-issued only.
+    let own_key = info.authority_key_id.is_none() || info.authority_key_id == info.subject_key_id;
+    info.self_signature_unverified = matches!(self_signature, Some(Err(_))) && own_key;
     if info.version == 1 && info.self_signed {
         info.is_ca = true;
     }
@@ -1014,6 +1196,11 @@ pub struct CertSummary {
 pub fn cert_summary(der: &[u8]) -> Res<CertSummary> {
     let (_, cert) = X509Certificate::from_der(der).map_err(|err| format!("not a valid X.509 certificate: {err}"))?;
     Ok(CertSummary { subject_raw: cert.subject().as_raw().to_vec(), issuer_raw: cert.issuer().as_raw().to_vec(), spki: cert.public_key().raw.to_vec(), serial: cert.raw_serial().to_vec() })
+}
+
+/// The subject key identifier a certificate carries.
+pub fn subject_key_id_of(der: &[u8]) -> Option<Vec<u8>> {
+    ski_and_aki(der).0
 }
 
 /// Subject key identifier and authority key identifier (key id only) from a certificate.
@@ -1176,7 +1363,9 @@ pub fn parse_csr(der: &[u8]) -> Res<CsrInfo> {
             }
         }
     }
+    let challenge_password = info.iter_attributes().any(|a| arcs_of(&a.oid) == oids::CHALLENGE_PASSWORD);
     Ok(CsrInfo {
+        challenge_password,
         subject: name_to_string(&info.subject),
         public_key_algorithm: pk.algorithm,
         key_size: pk.key_size,
@@ -1202,6 +1391,8 @@ pub struct CsrParts {
     pub key_usage: Vec<String>,
     /// Builder ids (`serverAuth`, `codeSigning`, …) requested in the CSR.
     pub extended_key_usage: Vec<String>,
+    /// Every other extension the CSR asks for, which issuing does not copy.
+    pub other_extensions: Vec<X509ExtensionInfo>,
 }
 
 pub fn csr_parts(der: &[u8]) -> Res<CsrParts> {
@@ -1222,6 +1413,13 @@ pub fn csr_parts(der: &[u8]) -> Res<CsrParts> {
         sans: info.sans,
         key_usage: info.key_usage,
         extended_key_usage: info.extended_key_usage,
+        other_extensions: info
+            .extensions
+            .into_iter()
+            .filter(|x| {
+                ![oids::EXT_SUBJECT_ALT_NAME, oids::EXT_KEY_USAGE, oids::EXT_EXTENDED_KEY_USAGE, oids::EXT_SUBJECT_KEY_ID, oids::EXT_AUTHORITY_KEY_ID].iter().any(|known| oids::oid_str(known) == x.oid)
+            })
+            .collect(),
     })
 }
 
@@ -1294,7 +1492,6 @@ fn san_matches_host(san: &str, host: &str) -> bool {
 
 fn dns_subtree_matches(name: &str, subtree: &str) -> bool {
     let candidate = name.trim().trim_end_matches('.').to_ascii_lowercase();
-    let candidate = candidate.strip_prefix("*.").unwrap_or(&candidate);
     let base = subtree.trim().trim_end_matches('.').to_ascii_lowercase();
     if base.is_empty() {
         return true;
@@ -1320,96 +1517,363 @@ fn ip_subtree_matches(ip: std::net::IpAddr, constraint: &[u8]) -> bool {
     }
 }
 
-fn check_name_constraints(parent_der: &[u8], parent_subject: &str, child_info: &CertificateInfo, problems: &mut Vec<String>) {
-    let Ok((_, parent_cert)) = X509Certificate::from_der(parent_der) else { return };
-    let mut dns_names: Vec<String> = child_info.sans.iter().filter_map(|s| s.strip_prefix("DNS:").or_else(|| s.strip_prefix("dns:")).map(|d| d.trim().to_string())).collect();
-    if dns_names.is_empty() {
-        for part in child_info.subject.split(',') {
-            if let Some(cn) = part.trim().strip_prefix("CN=")
-                && cn.contains('.')
-                && !cn.contains(' ')
-            {
-                dns_names.push(cn.trim().to_string());
-            }
-        }
+/// One name of a certificate, or the base of one name constraint, as the text used in messages.
+fn name_type(name: &GeneralName) -> &'static str {
+    match name {
+        GeneralName::DNSName(_) => "DNS",
+        GeneralName::RFC822Name(_) => "email",
+        GeneralName::URI(_) => "URI",
+        GeneralName::IPAddress(_) => "IP",
+        GeneralName::DirectoryName(_) => "directory name",
+        GeneralName::OtherName(..) => "otherName",
+        GeneralName::RegisteredID(_) => "registered ID",
+        GeneralName::X400Address(_) => "X.400 address",
+        GeneralName::EDIPartyName(_) => "EDI party name",
     }
-    let ip_addrs: Vec<std::net::IpAddr> = child_info.sans.iter().filter_map(|s| s.strip_prefix("IP:").or_else(|| s.strip_prefix("ip:"))).filter_map(|ip| ip.trim().parse().ok()).collect();
+}
 
-    for ext in parent_cert.iter_extensions() {
-        let is_nc_oid = arcs_of(&ext.oid) == [2, 5, 29, 30];
+/// A DNS-style constraint on a host: ".example.com" covers subdomains only, "example.com"
+/// exactly that host.
+fn host_within(host: &str, base: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let base = base.trim_end_matches('.').to_ascii_lowercase();
+    if base.starts_with('.') { host.ends_with(&base) } else { host == base }
+}
+
+fn email_within(name: &str, base: &str) -> Option<bool> {
+    let (local, host) = name.rsplit_once('@')?;
+    Some(match base.rsplit_once('@') {
+        Some((base_local, base_host)) => local == base_local && host.eq_ignore_ascii_case(base_host),
+        None => host_within(host, base),
+    })
+}
+
+/// The constraint applies to the URI's host. RFC 5280 requires rejecting a URI whose authority
+/// has no host name (none, or an IP address), so that is "cannot be checked".
+fn uri_within(uri: &str, base: &str) -> Option<bool> {
+    let (_, rest) = uri.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if host_port.starts_with('[') {
+        return None;
+    }
+    let host = host_port.split(':').next()?;
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    Some(host_within(host, base))
+}
+
+/// A name's relative distinguished names in a comparable form: string values without regard to
+/// case, string type or extra white space.
+fn canonical_rdns(name: &X509Name) -> Vec<Vec<(String, String)>> {
+    name.iter_rdn()
+        .map(|rdn| {
+            let mut attrs: Vec<(String, String)> = rdn
+                .iter()
+                .map(|a| {
+                    let value = match a.as_str() {
+                        Ok(text) => text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(),
+                        Err(_) => format!("#{}", hex::encode(a.attr_value().data)),
+                    };
+                    (oids::oid_str(&arcs_of(a.attr_type())), value)
+                })
+                .collect();
+            attrs.sort();
+            attrs
+        })
+        .collect()
+}
+
+/// Whether `name` falls inside the subtree `base` of the same type. None when this app cannot tell.
+fn within_subtree(name: &GeneralName, base: &GeneralName) -> Option<bool> {
+    match (name, base) {
+        (GeneralName::DNSName(n), GeneralName::DNSName(b)) => Some(dns_subtree_matches(n, b)),
+        (GeneralName::RFC822Name(n), GeneralName::RFC822Name(b)) => email_within(n, b),
+        (GeneralName::URI(n), GeneralName::URI(b)) => uri_within(n, b),
+        (GeneralName::IPAddress(n), GeneralName::IPAddress(b)) => {
+            let ip: std::net::IpAddr = match n.len() {
+                4 => std::net::IpAddr::from(<[u8; 4]>::try_from(*n).ok()?),
+                16 => std::net::IpAddr::from(<[u8; 16]>::try_from(*n).ok()?),
+                _ => return None,
+            };
+            matches!(b.len(), 8 | 32).then(|| ip_subtree_matches(ip, b))
+        }
+        (GeneralName::DirectoryName(n), GeneralName::DirectoryName(b)) => Some(canonical_rdns(n).starts_with(&canonical_rdns(b))),
+        _ => None,
+    }
+}
+
+/// Whether the wildcard `name` could be presented for a host the excluded subtree `base` covers
+/// one label below the wildcard's parent: `*.example.com` answers for `db.example.com`.
+///
+/// RFC 5280 §4.2.1.10 says nothing about wildcards, and OpenSSL accepts such a certificate,
+/// comparing it with the constraint as an ordinary name. Accepting it would let it be used for
+/// exactly the host the CA was forbidden to certify (Go fixed this as CVE-2025-61727), so it is
+/// rejected here on purpose. An exclusion deeper than one label is out of a wildcard's reach and
+/// is not affected.
+fn wildcard_reaches(name: &GeneralName, base: &GeneralName) -> bool {
+    let (GeneralName::DNSName(n), GeneralName::DNSName(b)) = (name, base) else { return false };
+    let Some(parent) = n.strip_prefix("*.") else { return false };
+    let base = b.trim_start_matches('.');
+    base.split_once('.').is_some_and(|(_, rest)| rest.trim_end_matches('.').eq_ignore_ascii_case(parent.trim_end_matches('.')))
+}
+
+/// Applies the name constraints of the CA certificate `ca` to one certificate below it (RFC 5280
+/// §4.2.1.10): the subject name, every subject alternative name and e-mail addresses in the
+/// subject. `end_entity` also has its common name treated as a host name when it has no DNS name,
+/// as TLS libraries that still read it do.
+fn check_name_constraints(ca: &X509Certificate, ca_subject: &str, child: &X509Certificate, end_entity: bool, problems: &mut Vec<String>) {
+    let child_subject = name_to_string(child.subject());
+    let mut constraints = None;
+    for ext in ca.iter_extensions() {
         match ext.parsed_extension() {
-            ParsedExtension::NameConstraints(nc) => {
-                if nc.permitted_subtrees.as_ref().is_some_and(|s| s.is_empty()) || nc.excluded_subtrees.as_ref().is_some_and(|s| s.is_empty()) {
-                    problems.push(format!("{parent_subject} has a malformed NameConstraints extension"));
-                }
-                if let Some(permitted) = &nc.permitted_subtrees {
-                    let permitted_dns: Vec<&str> = permitted
-                        .iter()
-                        .filter_map(|t| match &t.base {
-                            GeneralName::DNSName(d) => Some(*d),
-                            _ => None,
-                        })
-                        .collect();
-                    if !permitted_dns.is_empty() && dns_names.iter().any(|d| !permitted_dns.iter().any(|sub| dns_subtree_matches(d, sub))) {
-                        problems.push(format!("{} violates permitted DNS NameConstraints on {}", child_info.subject, parent_subject));
-                    }
-                    let permitted_ips: Vec<&[u8]> = permitted
-                        .iter()
-                        .filter_map(|t| match &t.base {
-                            GeneralName::IPAddress(b) => Some(*b),
-                            _ => None,
-                        })
-                        .collect();
-                    if !permitted_ips.is_empty() && ip_addrs.iter().any(|ip| !permitted_ips.iter().any(|sub| ip_subtree_matches(*ip, sub))) {
-                        problems.push(format!("{} violates permitted IP NameConstraints on {}", child_info.subject, parent_subject));
-                    }
-                }
-                if let Some(excluded) = &nc.excluded_subtrees {
-                    let excluded_dns: Vec<&str> = excluded
-                        .iter()
-                        .filter_map(|t| match &t.base {
-                            GeneralName::DNSName(d) => Some(*d),
-                            _ => None,
-                        })
-                        .collect();
-                    if dns_names.iter().any(|d| excluded_dns.iter().any(|sub| dns_subtree_matches(d, sub))) {
-                        problems.push(format!("{} violates excluded DNS NameConstraints on {}", child_info.subject, parent_subject));
-                    }
-                    let excluded_ips: Vec<&[u8]> = excluded
-                        .iter()
-                        .filter_map(|t| match &t.base {
-                            GeneralName::IPAddress(b) => Some(*b),
-                            _ => None,
-                        })
-                        .collect();
-                    if ip_addrs.iter().any(|ip| excluded_ips.iter().any(|sub| ip_subtree_matches(*ip, sub))) {
-                        problems.push(format!("{} violates excluded IP NameConstraints on {}", child_info.subject, parent_subject));
-                    }
-                }
-            }
-            _ if is_nc_oid && ext.critical => {
-                problems.push(format!("{parent_subject} has a malformed critical NameConstraints extension"));
+            ParsedExtension::NameConstraints(nc) => constraints = Some(nc),
+            _ if arcs_of(&ext.oid) == oids::EXT_NAME_CONSTRAINTS => {
+                problems.push(format!("{ca_subject} has a malformed NameConstraints extension"));
+                return;
             }
             _ => {}
         }
     }
+    let Some(constraints) = constraints else { return };
+    if constraints.permitted_subtrees.as_ref().is_some_and(|s| s.is_empty()) || constraints.excluded_subtrees.as_ref().is_some_and(|s| s.is_empty()) {
+        problems.push(format!("{ca_subject} has a malformed NameConstraints extension"));
+    }
+
+    let mut names: Vec<GeneralName> = Vec::new();
+    if child.subject().iter_rdn().next().is_some() {
+        names.push(GeneralName::DirectoryName(child.subject().clone()));
+    }
+    for ext in child.iter_extensions() {
+        if arcs_of(&ext.oid) != oids::EXT_SUBJECT_ALT_NAME {
+            continue;
+        }
+        match ext.parsed_extension() {
+            ParsedExtension::SubjectAlternativeName(san) => names.extend(san.general_names.iter().cloned()),
+            _ => problems.push(format!("the subject alternative names of {child_subject} cannot be read, so the name constraints of {ca_subject} cannot be checked")),
+        }
+    }
+    let has_dns = names.iter().any(|n| matches!(n, GeneralName::DNSName(_)));
+    names.extend(child.subject().iter_email().filter_map(|a| a.as_str().ok()).map(GeneralName::RFC822Name));
+    if end_entity && !has_dns {
+        names.extend(child.subject().iter_common_name().filter_map(|a| a.as_str().ok()).filter(|cn| cn.contains('.') && !cn.contains(' ')).map(GeneralName::DNSName));
+    }
+
+    let permitted = constraints.permitted_subtrees.as_deref().unwrap_or_default();
+    let excluded = constraints.excluded_subtrees.as_deref().unwrap_or_default();
+    for name in &names {
+        let same_type = |base: &&GeneralSubtree| std::mem::discriminant(&base.base) == std::mem::discriminant(name);
+        let kind = name_type(name);
+        let allowed: Vec<Option<bool>> = permitted.iter().filter(same_type).map(|t| within_subtree(name, &t.base)).collect();
+        let denied: Vec<Option<bool>> = excluded.iter().filter(same_type).map(|t| if wildcard_reaches(name, &t.base) { Some(true) } else { within_subtree(name, &t.base) }).collect();
+        if denied.contains(&Some(true)) {
+            // Say why when only the wildcard rule rejects it: other tools may accept the chain.
+            let wildcard_only = excluded.iter().filter(same_type).any(|t| wildcard_reaches(name, &t.base)) && !excluded.iter().filter(same_type).any(|t| within_subtree(name, &t.base) == Some(true));
+            let why = if wildcard_only { " (a wildcard name there also covers a host the CA excludes)" } else { "" };
+            problems.push(format!("{child_subject} violates excluded {kind} NameConstraints on {ca_subject}{why}"));
+        } else if !allowed.is_empty() && !allowed.contains(&Some(true)) && !allowed.contains(&None) {
+            problems.push(format!("{child_subject} violates permitted {kind} NameConstraints on {ca_subject}"));
+        } else if denied.contains(&None) || (!allowed.is_empty() && !allowed.contains(&Some(true))) {
+            problems.push(format!("{child_subject} has a {kind} name that cannot be checked against the NameConstraints on {ca_subject}"));
+        }
+    }
+}
+
+/// Extensions that may be marked critical in a path this app calls valid: it either enforces them
+/// or they cannot make an otherwise good path bad when no particular certificate policy is
+/// required. `policyConstraints` is not here, because it can require a policy and is not enforced.
+const HANDLED_CRITICAL_EXTENSIONS: &[&[u64]] = &[
+    oids::EXT_SUBJECT_KEY_ID,
+    oids::EXT_KEY_USAGE,
+    oids::EXT_SUBJECT_ALT_NAME,
+    &[2, 5, 29, 18], // issuerAltName
+    oids::EXT_BASIC_CONSTRAINTS,
+    oids::EXT_NAME_CONSTRAINTS,
+    oids::EXT_CRL_DISTRIBUTION_POINTS,
+    oids::EXT_CERTIFICATE_POLICIES,
+    &[2, 5, 29, 33], // policyMappings
+    oids::EXT_AUTHORITY_KEY_ID,
+    oids::EXT_EXTENDED_KEY_USAGE,
+    &[2, 5, 29, 54], // inhibitAnyPolicy
+    oids::EXT_AUTHORITY_INFO_ACCESS,
+    &[1, 3, 6, 1, 5, 5, 7, 1, 11],    // subjectInfoAccess
+    &[1, 3, 6, 1, 5, 5, 7, 48, 1, 5], // OCSP no-check
+    &[2, 16, 840, 1, 113730, 1, 1],   // Netscape certificate type
+];
+
+fn check_critical_extensions(cert: &X509Certificate, subject: &str, problems: &mut Vec<String>) {
+    for ext in cert.iter_extensions().filter(|ext| ext.critical) {
+        let arcs = arcs_of(&ext.oid);
+        if !HANDLED_CRITICAL_EXTENSIONS.contains(&arcs.as_slice()) {
+            problems.push(format!("{subject} has a critical extension this app does not check ({} {})", oids::extension_name(&arcs), oids::oid_str(&arcs)));
+        } else if matches!(ext.parsed_extension(), ParsedExtension::ParseError { .. }) {
+            problems.push(format!("{subject} has a malformed critical {} extension", oids::extension_name(&arcs)));
+        }
+    }
+}
+
+/// The name of a certificate's signature algorithm when it rests on a hash that no longer
+/// protects against forgery.
+fn weak_signature(cert: &X509Certificate) -> Option<String> {
+    let name = sig_alg_name(&cert.signature_algorithm);
+    let upper = name.to_ascii_uppercase();
+    let sha1_rsa_oiw = arcs_of(&cert.signature_algorithm.algorithm) == [1, 3, 14, 3, 2, 29];
+    (sha1_rsa_oiw || ["MD2WITH", "MD5WITH", "SHA1WITH"].iter().any(|weak| upper.contains(weak))).then_some(name)
 }
 
 /// Problems found while building a path from `leaf` to one of `anchors`.
-/// An empty list means a path was built and the checks below passed.
-/// Name constraints are applied to DNS and IP names on the leaf. Revocation is not fetched.
+/// An empty list means a path was built and the checks below passed: signatures, validity periods,
+/// CA and key usage constraints, path length, name constraints, unhandled critical extensions and
+/// MD5/SHA-1 signatures. Certificate policies are not evaluated and revocation is not fetched.
 pub fn validate_chain(leaf: &[u8], intermediates: &[Vec<u8>], anchors: &[Vec<u8>], hostname: Option<&str>) -> Vec<String> {
     validate_chain_path(leaf, intermediates, anchors, hostname).0
+}
+
+/// Longest path followed, and most partial paths explored, so a hostile bundle of cross-signed
+/// certificates cannot make the search run for ever.
+const MAX_PATH_CERTS: usize = 16;
+const MAX_PATH_STEPS: usize = 200;
+
+struct PathSearch<'a> {
+    anchors: &'a [Vec<u8>],
+    /// Candidate issuers, trust anchors first.
+    pool: Vec<&'a [u8]>,
+    leaf_problems: Vec<String>,
+    steps: usize,
+    /// The best path so far: whether it reaches an anchor, its problems and its certificates.
+    best: Option<(bool, Vec<String>, Vec<Vec<u8>>)>,
+}
+
+impl<'a> PathSearch<'a> {
+    fn solved(&self) -> bool {
+        matches!(&self.best, Some((true, problems, _)) if problems.is_empty())
+    }
+
+    /// Records a finished path if it beats the best: reaching an anchor first, then fewer
+    /// problems. Ties keep the earlier one, which tried anchors first.
+    fn offer(&mut self, path: &[&[u8]], reached: bool) {
+        let mut problems = self.leaf_problems.clone();
+        path_problems(path, reached, &mut problems);
+        if !reached {
+            problems.push("the chain does not reach one of the supplied trust anchors".into());
+        }
+        let better = match &self.best {
+            None => true,
+            Some((best_reached, best_problems, _)) => (reached && !best_reached) || (reached == *best_reached && problems.len() < best_problems.len()),
+        };
+        if better {
+            self.best = Some((reached, problems, path.iter().map(|c| c.to_vec()).collect()));
+        }
+    }
+
+    /// Depth-first over every certificate that could have issued the last one (RFC 4158): a
+    /// cross-signed copy of a root must not hide the path to the root that is trusted.
+    fn walk(&mut self, path: &mut Vec<&'a [u8]>) {
+        self.steps += 1;
+        let current = *path.last().expect("the path starts with the leaf");
+        if self.anchors.iter().any(|a| a.as_slice() == current) {
+            return self.offer(path, true);
+        }
+        let used: Vec<(Vec<u8>, Vec<u8>)> = path.iter().filter_map(|c| cert_summary(c).ok()).map(|s| (s.subject_raw, s.spki)).collect();
+        let issuers: Vec<&'a [u8]> = if path.len() >= MAX_PATH_CERTS || cert_summary(current).is_ok_and(|s| s.subject_raw == s.issuer_raw && issued_by(current, current)) {
+            vec![]
+        } else {
+            self.pool.iter().copied().filter(|c| !path.contains(c) && cert_summary(c).is_ok_and(|s| !used.contains(&(s.subject_raw, s.spki))) && issued_by(current, c)).collect()
+        };
+        if issuers.is_empty() {
+            return self.offer(path, false);
+        }
+        for issuer in issuers {
+            if self.solved() || (self.steps >= MAX_PATH_STEPS && self.best.is_some()) {
+                return;
+            }
+            path.push(issuer);
+            self.walk(path);
+            path.pop();
+        }
+    }
+}
+
+/// The checks on one candidate path (leaf first), other than those on the leaf alone.
+fn path_problems(path: &[&[u8]], reached: bool, problems: &mut Vec<String>) {
+    let now = now_ts();
+    let mut parsed = Vec::new();
+    for der in path {
+        match (parse_certificate(der), X509Certificate::from_der(der)) {
+            (Ok(info), Ok((_, cert))) => parsed.push((info, cert)),
+            _ => {
+                problems.push("a certificate in the chain could not be parsed".into());
+                return;
+            }
+        }
+    }
+    let leaf = &parsed[0].0;
+    let mut ca_certs_below: u32 = u32::from(leaf.is_ca && !leaf.self_signed);
+    for (i, (info, cert)) in parsed.iter().enumerate() {
+        let anchor = reached && i + 1 == parsed.len();
+        if i > 0 {
+            if !info.is_ca {
+                problems.push(format!("{} is not a CA certificate", info.subject));
+            }
+            if !info.key_usage.is_empty() && !info.key_usage.iter().any(|k| k == "Certificate Sign") {
+                problems.push(format!("{} does not allow certificate signing", info.subject));
+            }
+            if info.not_before > now {
+                problems.push(format!("{} is not valid yet", info.subject));
+            }
+            if info.not_after < now {
+                problems.push(format!("{} has expired", info.subject));
+            }
+            if let Some(limit) = info.path_len
+                && ca_certs_below > limit
+            {
+                problems.push(format!("{} path length of {limit} is exceeded", info.subject));
+            }
+            // Self-issued intermediates (a CA changing its own key) are exempt from the names.
+            for (j, (_, below)) in parsed.iter().enumerate().take(i) {
+                if j == 0 || below.subject().as_raw() != below.issuer().as_raw() {
+                    check_name_constraints(cert, &info.subject, below, j == 0, problems);
+                }
+            }
+            if !info.self_signed {
+                ca_certs_below += 1;
+            }
+        }
+        if anchor && cert.subject().as_raw() == cert.issuer().as_raw() && !info.self_signed {
+            problems.push(format!("{} has an invalid self-signature", info.subject));
+        }
+        // A trust anchor is trusted as configured; its extensions and own signature are not
+        // what the path rests on. A leaf that is itself the anchor is still checked.
+        if i == 0 || !anchor {
+            check_critical_extensions(cert, &info.subject, problems);
+        }
+        if !anchor
+            && !info.self_signed
+            && let Some(algorithm) = weak_signature(cert)
+        {
+            problems.push(format!("{} is signed with {algorithm}, which is no longer secure", info.subject));
+        }
+    }
+}
+
+/// The issuers of `leaf` found among `pool`, nearest first. Every step is verified by signature;
+/// a path ending in a self-signed certificate is preferred over one that stops short.
+pub fn issuer_path(leaf: &[u8], pool: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let roots: Vec<Vec<u8>> = pool.iter().filter(|c| c.as_slice() != leaf && parse_certificate(c).is_ok_and(|i| i.self_signed)).cloned().collect();
+    if parse_certificate(leaf).is_ok_and(|i| i.self_signed) {
+        return vec![];
+    }
+    validate_chain_path(leaf, pool, &roots, None).1.split_off(1)
 }
 
 /// [`validate_chain`], plus the path it built: the leaf first, then each issuer it found (ending
 /// with the trust anchor when one was reached). Revocation checking walks this path.
 pub fn validate_chain_path(leaf: &[u8], intermediates: &[Vec<u8>], anchors: &[Vec<u8>], hostname: Option<&str>) -> (Vec<String>, Vec<Vec<u8>>) {
-    let mut problems = Vec::new();
-    let mut path = vec![leaf.to_vec()];
     let Ok(leaf_info) = parse_certificate(leaf) else {
-        return (vec!["the certificate could not be parsed".into()], path);
+        return (vec!["the certificate could not be parsed".into()], vec![leaf.to_vec()]);
     };
+    let mut problems = Vec::new();
     let now = now_ts();
     if leaf_info.not_before > now {
         problems.push(format!("{} is not valid yet", leaf_info.subject));
@@ -1427,64 +1891,17 @@ pub fn validate_chain_path(leaf: &[u8], intermediates: &[Vec<u8>], anchors: &[Ve
             problems.push("the certificate is not valid for TLS server authentication".into());
         }
     }
-    let pool: Vec<&[u8]> = intermediates.iter().map(|c| c.as_slice()).chain(anchors.iter().map(|c| c.as_slice())).collect();
-    let mut current = leaf.to_vec();
-    let mut reached = anchors.iter().any(|a| a.as_slice() == leaf);
-    if reached
-        && let Ok(sum) = cert_summary(leaf)
-        && sum.subject_raw == sum.issuer_raw
-        && !leaf_info.self_signed
-    {
-        problems.push(format!("{} has an invalid self-signature", leaf_info.subject));
-    }
-    let mut ca_certs_below: u32 = u32::from(leaf_info.is_ca && !leaf_info.self_signed);
-    for _ in 0..16 {
-        if reached {
-            break;
-        }
-        let Some(parent) = pool.iter().copied().find(|c| *c != current.as_slice() && issued_by(&current, c)) else { break };
-        let Ok(parent_info) = parse_certificate(parent) else {
-            problems.push("a certificate in the chain could not be parsed".into());
-            break;
-        };
-        if !parent_info.is_ca {
-            problems.push(format!("{} is not a CA certificate", parent_info.subject));
-        }
-        if !parent_info.key_usage.is_empty() && !parent_info.key_usage.iter().any(|k| k == "Certificate Sign") {
-            problems.push(format!("{} does not allow certificate signing", parent_info.subject));
-        }
-        if parent_info.not_before > now {
-            problems.push(format!("{} is not valid yet", parent_info.subject));
-        }
-        if parent_info.not_after < now {
-            problems.push(format!("{} has expired", parent_info.subject));
-        }
-        if let Some(limit) = parent_info.path_len
-            && ca_certs_below > limit
-        {
-            problems.push(format!("{} path length of {limit} is exceeded", parent_info.subject));
-        }
-        check_name_constraints(parent, &parent_info.subject, &leaf_info, &mut problems);
-        reached = anchors.iter().any(|a| a.as_slice() == parent);
-        if reached
-            && let Ok(sum) = cert_summary(parent)
-            && sum.subject_raw == sum.issuer_raw
-            && !parent_info.self_signed
-        {
-            problems.push(format!("{} has an invalid self-signature", parent_info.subject));
-        }
-        if !parent_info.self_signed {
-            ca_certs_below += 1;
-        }
-        current = parent.to_vec();
-        path.push(current.clone());
-        if parent_info.self_signed {
-            break;
+    let mut pool: Vec<&[u8]> = Vec::new();
+    for c in anchors.iter().chain(intermediates) {
+        if !pool.contains(&c.as_slice()) {
+            pool.push(c);
         }
     }
-    if !reached {
-        problems.push("the chain does not reach one of the supplied trust anchors".into());
-    }
+    let mut search = PathSearch { anchors, pool, leaf_problems: problems, steps: 0, best: None };
+    search.walk(&mut vec![leaf]);
+    let (_, mut problems, path) = search.best.expect("a walk always offers at least one path");
+    let mut seen = std::collections::HashSet::new();
+    problems.retain(|p| seen.insert(p.clone()));
     (problems, path)
 }
 
@@ -1516,6 +1933,19 @@ mod tests {
         assert!(matches!(parse_san("https://example.com/x").unwrap(), San::Uri(_)));
         assert!(parse_san("bad host!").is_err());
         assert!(parse_san("bücher.de").is_err());
+    }
+
+    #[test]
+    fn ip_name_constraints_read_as_prefixes() {
+        let show = |b: &[u8]| subtree_to_string(&GeneralName::IPAddress(b));
+        assert_eq!(show(&[10, 0, 0, 0, 255, 0, 0, 0]), "IP:10.0.0.0/8");
+        assert_eq!(show(&[192, 168, 4, 0, 255, 255, 252, 0]), "IP:192.168.4.0/22");
+        assert_eq!(show(&[10, 0, 0, 0, 255, 0, 255, 0]), "IP:10.0.0.0/255.0.255.0");
+        let mut v6 = [0u8; 32];
+        v6[0] = 0xfd;
+        v6[16..22].fill(0xff);
+        assert_eq!(show(&v6), "IP:fd00::/48");
+        assert_eq!(show(&[1, 2, 3]), "IP:010203");
     }
 
     #[test]
@@ -1611,5 +2041,33 @@ mod tests {
         assert_eq!(crl_info.crl_number.as_deref(), Some("7"));
         assert_eq!(crl_info.revoked_entries[0].serial_number, "0A0B");
         assert_eq!(crl_info.revoked_entries[0].reason, "keyCompromise");
+    }
+
+    #[test]
+    fn issuers_are_matched_by_signature_not_name() {
+        let now = now_ts();
+        let make = |cn: &str, issuer: Option<(&PrivateKey, &[u8])>| {
+            let key = PrivateKey::generate("ECDSA", 0, Some("P-256")).unwrap();
+            let signing = issuer.map(|i| i.0).unwrap_or(&key);
+            let der = build_certificate(
+                CertTemplate {
+                    serial: random_serial(),
+                    subject_der: encode_dn(&parse_dn(cn).unwrap()),
+                    not_before: now - 60,
+                    not_after: now + 86_400,
+                    spki_der: key.public_key_der().unwrap(),
+                    extensions: vec![ext_basic_constraints(true, None)],
+                },
+                &Signer { key: signing, cert_der: issuer.map(|i| i.1), sig_alg: signing.default_sig_alg(None).unwrap() },
+            )
+            .unwrap();
+            (key, der)
+        };
+        let (root_key, root) = make("CN=Same Name", None);
+        let (_, impostor) = make("CN=Same Name", None);
+        let (_, leaf) = make("CN=leaf", Some((&root_key, &root)));
+        assert!(issuer_path(&leaf, std::slice::from_ref(&impostor)).is_empty());
+        assert_eq!(issuer_path(&leaf, &[impostor, root.clone()]), vec![root.clone()]);
+        assert!(issuer_path(&root, std::slice::from_ref(&root)).is_empty());
     }
 }

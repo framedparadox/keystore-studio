@@ -1,11 +1,12 @@
 import React, { useMemo, useRef, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Activity, ClipboardPaste, Copy, Download, Eye, FileBadge, FolderArchive, FolderOpen, Layers, MoreHorizontal, Search, Shapes, ShieldCheck, X } from "lucide-react";
-import { certificateTree, issuerChain, type CertificateTreeRow } from "../lib/certificates";
+import { certificateTree, type CertificateTreeRow } from "../lib/certificates";
+import { useIssuerPath } from "../lib/issuers";
 import type { OpenCertificate } from "../types/crypto";
 import { errorMessage } from "../lib/api";
 import { FILTERS, pickFiles } from "../lib/files";
-import { CERTIFICATE_ROLE_LABEL, certificateRole, cnOf, entryMatches, type CertificateRole } from "../lib/keystore";
+import { claimsSelfSigned, CERTIFICATE_ROLE_LABEL, certificateRole, cnOf, entryMatches, type CertificateRole } from "../lib/keystore";
 import { CERTIFICATE_ROLE_VIEW } from "../components/certificate-icons";
 import { daysUntilExpiry, entryHealth, summarize } from "../lib/metrics";
 import { useStore } from "../state/store";
@@ -55,7 +56,7 @@ const TreeIndent: React.FC<{ depth: number; lastChild: boolean; children: React.
 const KindIcon: React.FC<{ c: OpenCertificate; hint?: string; count?: number }> = ({ c, hint, count }) => {
   const leaf = c.entry.certificate_chain[0];
   const role = roleOf(c);
-  const detail = role !== "end-entity" ? "" : leaf?.self_signed ? " · self-signed" : leaf?.sans[0] ? ` · ${leaf.sans[0]}` : "";
+  const detail = role !== "end-entity" ? "" : claimsSelfSigned(leaf) ? " · self-signed" : leaf?.sans[0] ? ` · ${leaf.sans[0]}` : "";
   const label = `${CERTIFICATE_ROLE_LABEL[role]}${detail}`;
   return (
     <span data-cert-kind={role} className="relative inline-flex">
@@ -106,7 +107,7 @@ export const CertificatesView: React.FC = () => {
   const inspecting = byId(inspectId);
   const exporting = byId(exportId);
   const exportLeaf = exporting?.entry.certificate_chain[0];
-  const exportChain = useMemo(() => (exportLeaf ? issuerChain(exportLeaf, pool) : []), [exportLeaf, pool]);
+  const exportChain = useIssuerPath(exportLeaf, pool);
 
   const entries = useMemo(() => certificates.map((c) => c.entry), [certificates]);
   const sum = summarize(entries);
@@ -245,7 +246,7 @@ export const CertificatesView: React.FC = () => {
       cell: (row) => {
         const { cert: c, depth, lastChild, groupSize, expandable } = row;
         const leaf = c.entry.certificate_chain[0];
-        const issued = leaf?.self_signed ? "Self-signed" : `Issued by ${cnOf(c.entry.issuer)}`;
+        const issued = claimsSelfSigned(leaf) ? "Self-signed" : `Issued by ${cnOf(c.entry.issuer)}`;
         // The top of a bundle says what it holds.
         const meta = expandable ? `${issued} · bundle of ${groupSize} in ${c.source}` : issued;
         return (

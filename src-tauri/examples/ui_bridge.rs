@@ -7,6 +7,25 @@ use std::io::{BufRead, BufReader, Read, Write};
 /// The app state the UI saves, kept in memory so a page reload restores it like a restart does.
 static APP_STATE: std::sync::Mutex<serde_json::Value> = std::sync::Mutex::new(serde_json::Value::Null);
 
+/// The issuance ledger and CRL numbers, which the app keeps in its data folder, kept in memory.
+static LEDGER: std::sync::Mutex<Vec<serde_json::Value>> = std::sync::Mutex::new(Vec::new());
+static CRL_NUMBERS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// As record_issuance in src/commands.rs.
+fn record_issuance(leaf: Option<&keystore_studio_lib::model::CertificateInfo>, issuer: Option<&keystore_studio_lib::model::CertificateInfo>, profile: &str) {
+    let Some(leaf) = leaf else { return };
+    if let Ok(mut ledger) = LEDGER.lock() {
+        ledger.push(serde_json::json!({
+            "serial": leaf.serial_number,
+            "subject": leaf.subject,
+            "ski": leaf.subject_key_id.clone().unwrap_or_default(),
+            "not_after": leaf.valid_to,
+            "profile": profile,
+            "issuer_ski": issuer.and_then(|c| c.subject_key_id.clone()).unwrap_or_default(),
+        }));
+    }
+}
+
 /// The real vault, kept in a fresh folder of its own for each bridge run, so it starts empty.
 fn vault() -> &'static keystore_studio_lib::vault::VaultState {
     static VAULT: std::sync::OnceLock<keystore_studio_lib::vault::VaultState> = std::sync::OnceLock::new();
@@ -39,25 +58,26 @@ fn to_json<T: serde::Serialize>(v: T) -> Result<serde_json::Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
 
+/// A DataSource from the UI: { path } or { text }.
+fn source_of(v: &serde_json::Value) -> Result<Vec<u8>, String> {
+    if let Some(p) = v.get("path").and_then(|p| p.as_str()).filter(|p| !p.is_empty()) {
+        return std::fs::read(p).map_err(|e| format!("cannot read {p}: {e}"));
+    }
+    if let Some(t) = v.get("text").and_then(|t| t.as_str()) {
+        return Ok(t.as_bytes().to_vec());
+    }
+    Err("the input has neither path nor text".into())
+}
+
 fn handle(cmd: &str, args: &serde_json::Value) -> Result<serde_json::Value, String> {
     let s = |k: &str| -> String { args.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string() };
-    // A DataSource from the UI: { path } or { text }.
-    let source = |k: &str| -> Result<Vec<u8>, String> {
-        let v = args.get(k).ok_or_else(|| format!("missing {k}"))?;
-        if let Some(p) = v.get("path").and_then(|p| p.as_str()).filter(|p| !p.is_empty()) {
-            return std::fs::read(p).map_err(|e| format!("cannot read {p}: {e}"));
-        }
-        if let Some(t) = v.get("text").and_then(|t| t.as_str()) {
-            return Ok(t.as_bytes().to_vec());
-        }
-        Err(format!("{k} has neither path nor text"))
-    };
+    let source = |k: &str| -> Result<Vec<u8>, String> { source_of(args.get(k).ok_or_else(|| format!("missing {k}"))?) };
 
     match cmd {
         // e2e: true makes the UI take file-dialog answers from window.__xksStub instead of
         // calling the native dialog plugin, which does not exist in a plain browser.
         "app_info" => Ok(serde_json::json!({
-            "version": "1.0.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "data_dir": std::env::temp_dir().to_string_lossy(),
             "platform": "macos",
             "home_dir": std::env::var("HOME").unwrap_or_default(),
@@ -78,7 +98,45 @@ fn handle(cmd: &str, args: &serde_json::Value) -> Result<serde_json::Value, Stri
         "vault_list_secrets" => to_json(vault().list_secrets()?),
         "examine_tls" => {
             let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(443) as u16;
-            to_json(keystore_studio_lib::tls::inspect(&s("host"), port, 10)?)
+            let options: keystore_studio_lib::tls::TlsOptions = opt_arg(args, "options")?.unwrap_or_default();
+            let entry: Option<keystore_studio_lib::model::KeystoreEntry> = opt_arg(args, "clientEntry")?;
+            let identity = entry.as_ref().map(keystore_studio_lib::tls::ClientIdentity::from_entry).transpose()?;
+            to_json(keystore_studio_lib::tls::inspect_with(&s("host"), port, &options, identity.as_ref())?)
+        }
+        "check_endpoints" => {
+            let endpoints: Vec<keystore_studio_lib::monitor::Endpoint> = arg(args, "endpoints")?;
+            to_json(keystore_studio_lib::monitor::check_all(&endpoints, opt_arg::<String>(args, "trustAnchorsPem")?.as_deref(), 10)?)
+        }
+        "tls_scan_version" => {
+            let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(443) as u16;
+            let options: keystore_studio_lib::tlsscan::ScanOptions = opt_arg(args, "options")?.unwrap_or_default();
+            to_json(keystore_studio_lib::tlsscan::scan_version(&s("host"), port, &s("version"), &options)?)
+        }
+        "tls_scan_assess" => {
+            let versions: Vec<keystore_studio_lib::tlsscan::VersionResult> = arg(args, "versions")?;
+            to_json(keystore_studio_lib::tlsscan::assess(&versions))
+        }
+        "tls_scan_cancel" => {
+            keystore_studio_lib::tlsscan::cancel(args.get("scanId").and_then(|v| v.as_u64()).unwrap_or(0));
+            to_json(())
+        }
+        "aia_repair" => {
+            let policy = keystore_studio_lib::aia::Policy { allow_private: args.get("allowPrivate").and_then(|v| v.as_bool()).unwrap_or(false) };
+            to_json(keystore_studio_lib::aia::repair(&s("leafPem"), &s("othersPem"), &keystore_studio_lib::tls::system_trust_anchors_pem(), policy)?)
+        }
+        "ct_search" => {
+            // XKS_CT_BASE points the UI test at a local server with a recorded reply.
+            let base = std::env::var("XKS_CT_BASE").unwrap_or_else(|_| keystore_studio_lib::ct::CRT_SH.to_string());
+            to_json(keystore_studio_lib::ct::search_at(&base, &s("domain"), args.get("includeExpired").and_then(|v| v.as_bool()).unwrap_or(false))?)
+        }
+        "dns_tlsa" => to_json(keystore_studio_lib::dnsrec::tlsa(&source("data")?, &arg(args, "input")?)?),
+        "dns_caa" => {
+            let entries: Vec<keystore_studio_lib::dnsrec::CaaEntry> = arg(args, "entries")?;
+            to_json(keystore_studio_lib::dnsrec::caa(&s("domain"), &entries)?)
+        }
+        "resolve_addresses" => {
+            let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(443) as u16;
+            to_json(keystore_studio_lib::tls::resolve_target(&s("host"), port)?)
         }
         "run_terminal_command" => {
             let cwd = args.get("cwd").and_then(|v| v.as_str()).map(String::from);
@@ -145,6 +203,7 @@ fn handle(cmd: &str, args: &serde_json::Value) -> Result<serde_json::Value, Stri
                 "format": fmt.name(),
                 "byte_length": n,
                 "mtime_ms": keystore_studio_lib::keystore::mtime_ms(std::path::Path::new(&path)),
+                "container": std::fs::read(&path).ok().and_then(|b| keystore_studio_lib::container::report(&b, None).ok()),
             }))
         }
         "test_connection" => {
@@ -156,6 +215,74 @@ fn handle(cmd: &str, args: &serde_json::Value) -> Result<serde_json::Value, Stri
             let pw = args.get("password").and_then(|v| v.as_str()).filter(|p| !p.is_empty());
             serde_json::to_value(keystore_studio_lib::detect::examine(&source("data")?, pw)?).map_err(|e| e.to_string())
         }
+        "match_keys" => {
+            let list = args.get("sources").and_then(|v| v.as_array()).ok_or("missing sources")?;
+            let read = list
+                .iter()
+                .map(|v| {
+                    Ok(keystore_studio_lib::matcher::MatchSource {
+                        name: v.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+                        data: source_of(v.get("data").ok_or("missing data")?)?,
+                        password: v.get("password").and_then(|p| p.as_str()).map(String::from),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            to_json(keystore_studio_lib::matcher::compare(&read)?)
+        }
+        "parse_asn1" => {
+            let block = args.get("block").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let reveal = args.get("reveal").and_then(|v| v.as_bool()).unwrap_or(false);
+            to_json(keystore_studio_lib::asn1::parse(&source("data")?, block, reveal)?)
+        }
+        "container_report" => to_json(keystore_studio_lib::container::report(&source("data")?, args.get("password").and_then(|v| v.as_str()))?),
+        "lint_certificates" => to_json(keystore_studio_lib::lint::lint_all(&source("data")?, &s("profile"))?),
+        "jar_verify" => to_json(keystore_studio_lib::jarverify::verify(&s("path"), args.get("tsaTrustPem").and_then(|v| v.as_str()).filter(|p| !p.trim().is_empty()))?),
+        "jar_sign" => to_json(keystore_studio_lib::jar::sign_jar_with_trust(
+            &s("inputPath"),
+            &s("outputPath"),
+            &arg(args, "signerEntry")?,
+            opt_arg::<String>(args, "tsaUrl")?.as_deref(),
+            opt_arg::<String>(args, "tsaTrustPem")?.as_deref(),
+        )?),
+        "jwt_verify_key" => to_json(keystore_studio_lib::jwt::verify_with_key(s("token").trim(), &source("key")?)?),
+        "jwt_verify_secret" => {
+            let secret = keystore_studio_lib::jwt::secret_from_text(&s("secret"), arg(args, "base64")?)?;
+            to_json(keystore_studio_lib::jwt::verify_with_secret(s("token").trim(), secret)?)
+        }
+        "jwt_encode" => {
+            use keystore_studio_lib::jwt::SigningKey;
+            let key: serde_json::Value = arg(args, "key")?;
+            let entry: keystore_studio_lib::model::KeystoreEntry;
+            let signing = match key["kind"].as_str() {
+                Some("secret") => SigningKey::Secret(keystore_studio_lib::jwt::secret_from_text(key["secret"].as_str().unwrap_or(""), key["base64"].as_bool().unwrap_or(false))?),
+                Some("private") => SigningKey::Private(keystore_studio_lib::keys::PrivateKey::from_bytes(&source_of(&key["data"])?, key["password"].as_str())?),
+                Some("entry") => {
+                    entry = arg(&key, "entry")?;
+                    SigningKey::Entry(&entry)
+                }
+                _ => return Err("unknown signing key".into()),
+            };
+            to_json(keystore_studio_lib::jwt::encode(&s("headerJson"), &s("payloadJson"), &signing)?)
+        }
+        "jwt_example" => to_json(keystore_studio_lib::jwt::example(&s("algorithm"))?),
+        "jwt_verify" => to_json(keystore_studio_lib::jwt::verify(s("token").trim(), &arg(args, "entry")?)?),
+        "file_digests" => to_json(keystore_studio_lib::filesign::digests(&s("path"))?),
+        "file_sign" => {
+            let key = keystore_studio_lib::entry::private_key(&arg(args, "signerEntry")?)?;
+            to_json(keystore_studio_lib::filesign::sign(&s("inputPath"), &s("outputPath"), &key, &s("hash"), arg(args, "pss")?, arg(args, "base64")?)?)
+        }
+        "file_verify" => to_json(keystore_studio_lib::filesign::verify(&s("inputPath"), &source("signature")?, &source("key")?, &s("hash"), arg(args, "pss")?)?),
+        "cms_encrypt" => {
+            let recipients: Vec<serde_json::Value> = arg(args, "recipients")?;
+            let certs = recipients.iter().map(source_of).collect::<Result<Vec<_>, _>>()?;
+            to_json(keystore_studio_lib::cmsenc::encrypt_to_file(&source("data")?, &certs, &s("outputPath"), &s("form"), &arg(args, "options")?)?)
+        }
+        "cms_envelope_info" => to_json(keystore_studio_lib::cmsenc::inspect(&keystore_studio_lib::cmsenc::input_der(&source("data")?)?)?),
+        "cms_decrypt" => to_json(keystore_studio_lib::cmsenc::decrypt_to_file(&source("data")?, &arg(args, "signerEntry")?, &s("outputPath"))?),
+        "verify_app_signature" => to_json(keystore_studio_lib::apk::verify_app(&s("path"))?),
+        "os_cert_stores" => to_json(keystore_studio_lib::osstore::list()),
+        "os_cert_store" => to_json(keystore_studio_lib::osstore::read(&s("id"))?),
+        "template_from_certificate" => to_json(keystore_studio_lib::templates::from_certificate(&source("data")?)?),
         // Conversions: the same engine calls the Tauri commands make.
         "convert_certificates" | "convert_private_key" | "convert_public_key" | "convert_encoding" | "convert_truststore" | "entries_to_pem" => {
             use keystore_studio_lib::convert;
@@ -174,6 +301,7 @@ fn handle(cmd: &str, args: &serde_json::Value) -> Result<serde_json::Value, Stri
             };
             serde_json::to_value(convert::deliver(out, opt("path").as_deref())?).map_err(|e| e.to_string())
         }
+        "read_text_file" => std::fs::read_to_string(s("path")).map(serde_json::Value::String).map_err(|e| e.to_string()),
         "write_text_file" => {
             let path = s("path");
             keystore_studio_lib::util::write_atomic(std::path::Path::new(&path), s("content").as_bytes())?;
@@ -184,6 +312,9 @@ fn handle(cmd: &str, args: &serde_json::Value) -> Result<serde_json::Value, Stri
             let input: keystore_studio_lib::model::GenerateKeyPairInput = arg(args, "input")?;
             let issuer: Option<keystore_studio_lib::model::KeystoreEntry> = opt_arg(args, "issuer")?;
             let (entry, note) = keystore_studio_lib::ops::issue_key_pair(&input, issuer.as_ref())?;
+            if let Some(ca) = &issuer {
+                record_issuance(entry.certificate_chain.first(), ca.certificate_chain.first(), "generate");
+            }
             let mut value = serde_json::to_value(entry).map_err(|e| e.to_string())?;
             if let (Some(note), Some(obj)) = (note, value.as_object_mut()) {
                 obj.insert("validity_note".into(), note.into());
@@ -197,7 +328,12 @@ fn handle(cmd: &str, args: &serde_json::Value) -> Result<serde_json::Value, Stri
         }
         "generate_csr" => to_json(keystore_studio_lib::ops::generate_csr(&arg(args, "entry")?, &arg(args, "options")?)?),
         "import_ca_reply" => to_json(keystore_studio_lib::ops::import_ca_reply(&arg(args, "entry")?, &source("reply")?)?),
-        "sign_csr" => to_json(keystore_studio_lib::ops::sign_csr(&arg(args, "input")?, &arg(args, "caEntry")?)?),
+        "sign_csr" | "cross_sign" => {
+            let ca: keystore_studio_lib::model::KeystoreEntry = arg(args, "caEntry")?;
+            let signed = if cmd == "sign_csr" { keystore_studio_lib::ops::sign_csr(&arg(args, "input")?, &ca)? } else { keystore_studio_lib::ops::cross_sign(&arg(args, "input")?, &ca)? };
+            record_issuance(Some(&signed.certificate), ca.certificate_chain.first(), if cmd == "sign_csr" { "sign-csr" } else { "cross-sign" });
+            to_json(signed)
+        }
         "inspect_csr" => to_json(keystore_studio_lib::x509::parse_csr(&keystore_studio_lib::x509::csr_der_from_bytes(&source("data")?)?)?),
         "rotate_key" => {
             let issuer: Option<keystore_studio_lib::model::KeystoreEntry> = opt_arg(args, "issuer")?;
@@ -226,6 +362,13 @@ fn handle(cmd: &str, args: &serde_json::Value) -> Result<serde_json::Value, Stri
             }
             to_json(problems)
         }
+        "issuer_path" => {
+            let leaf = keystore_studio_lib::x509::certificates_from_bytes(s("leafPem").as_bytes())?.remove(0);
+            let text = s("poolPem");
+            let pool = if text.trim().is_empty() { Vec::new() } else { keystore_studio_lib::x509::certificates_from_bytes(text.as_bytes())? };
+            let path: Vec<String> = keystore_studio_lib::x509::issuer_path(&leaf, &pool).iter().map(|c| keystore_studio_lib::util::colon_hex(&keystore_studio_lib::util::sha256(c))).collect();
+            to_json(path)
+        }
         // A browser has no native window to mark.
         "set_document_edited" => to_json(()),
         "system_trust_anchors" => to_json(keystore_studio_lib::tls::system_trust_anchors_pem()),
@@ -247,8 +390,111 @@ fn handle(cmd: &str, args: &serde_json::Value) -> Result<serde_json::Value, Stri
             let methods: Vec<&str> = methods.iter().map(String::as_str).collect();
             to_json(keystore_studio_lib::revocation::check_each(&subject, &issuer, &methods, &keystore_studio_lib::revocation::network())?)
         }
-        "ledger_search" => Ok(serde_json::json!([])),
-        "ca_next_crl_number" => Ok(serde_json::json!(1)),
+        "ledger_search" => {
+            let q = s("query").trim().to_ascii_lowercase();
+            let ledger = LEDGER.lock().map_err(|e| e.to_string())?;
+            let hit = |r: &&serde_json::Value| ["serial", "subject", "ski"].iter().any(|k| r[k].as_str().unwrap_or("").to_ascii_lowercase().contains(&q));
+            to_json(ledger.iter().filter(hit).collect::<Vec<_>>())
+        }
+        "ledger_delete" => {
+            let serial = s("serial");
+            LEDGER.lock().map_err(|e| e.to_string())?.retain(|r| !r["serial"].as_str().unwrap_or("").eq_ignore_ascii_case(serial.trim()));
+            to_json(())
+        }
+        "ca_next_crl_number" => {
+            let ski = s("caSki");
+            let numbers = CRL_NUMBERS.lock().map_err(|e| e.to_string())?;
+            to_json(numbers.iter().filter(|(k, _)| *k == ski).map(|(_, n)| *n).max().unwrap_or(0).saturating_add(1))
+        }
+        "generate_crl" => {
+            let ca: keystore_studio_lib::model::KeystoreEntry = arg(args, "caEntry")?;
+            let revoked: Vec<keystore_studio_lib::model::RevokedCertEntry> = arg(args, "revokedEntries")?;
+            let number: u64 = arg(args, "crlNumber")?;
+            let crl = keystore_studio_lib::ops::generate_crl(&ca, arg(args, "nextUpdateDays")?, number, &revoked, opt_arg::<String>(args, "signatureHash")?.as_deref())?;
+            if let Some(ski) = ca.certificate_chain.first().and_then(|c| c.subject_key_id.clone()) {
+                CRL_NUMBERS.lock().map_err(|e| e.to_string())?.push((ski, number));
+            }
+            to_json(crl)
+        }
+        "read_crl" => {
+            let bytes = source("data")?;
+            let der = if keystore_studio_lib::util::looks_textual(&bytes) {
+                let text = String::from_utf8_lossy(&bytes);
+                keystore_studio_lib::util::pem_blocks(&text).into_iter().find(|b| b.tag.contains("CRL")).map(|b| b.der).ok_or("no CRL found in the PEM data")?
+            } else {
+                bytes
+            };
+            let issuer_spki = match opt_arg::<String>(args, "issuerPem")?.filter(|p| !p.trim().is_empty()) {
+                Some(pem) => Some(keystore_studio_lib::x509::cert_summary(&keystore_studio_lib::x509::certificates_from_bytes(pem.as_bytes())?.remove(0))?.spki),
+                None => None,
+            };
+            to_json(keystore_studio_lib::x509::parse_crl(&der, issuer_spki.as_deref())?)
+        }
+        "cms_sign" => {
+            use keystore_studio_lib::{cms, entry, model::CmsSignResult, util};
+            let signer: keystore_studio_lib::model::KeystoreEntry = arg(args, "signerEntry")?;
+            let detached: bool = arg(args, "detached")?;
+            let data = source("content")?;
+            let key = entry::private_key(&signer)?;
+            // No timestamp: the bridge never asks a timestamp authority from this command.
+            let (der, _) = cms::sign_timestamped(&data, &key, &entry::chain_der(&signer)?, detached, None)?;
+            let (_, alg) = cms::cms_algorithms(&key)?;
+            to_json(CmsSignResult {
+                signer_alias: signer.alias.clone(),
+                algorithm: alg.name(),
+                detached,
+                content_sha256: util::upper_hex(&util::sha256(&data)),
+                cms_pem: util::to_pem("PKCS7", &der),
+                byte_length: der.len(),
+                signed_at: util::fmt_ts(util::now_ts()),
+                timestamp: None,
+            })
+        }
+        "cms_verify" => {
+            let der = keystore_studio_lib::cms::cms_der_from_bytes(&source("signature")?)?;
+            let content = match args.get("content") {
+                Some(v) if !v.is_null() => Some(source("content")?),
+                _ => None,
+            };
+            let extra = match opt_arg::<keystore_studio_lib::model::KeystoreEntry>(args, "entry")? {
+                Some(e) => keystore_studio_lib::entry::chain_der(&e)?,
+                None => vec![],
+            };
+            to_json(keystore_studio_lib::cms::verify_with_trust(&der, content.as_deref(), &extra, opt_arg::<String>(args, "tsaTrustPem")?.as_deref())?)
+        }
+        "jwt_sign" => {
+            let input: serde_json::Value = arg(args, "input")?;
+            let text = |k: &str| input[k].as_str().unwrap_or("").to_string();
+            let (issuer, subject, audience, custom) = (text("issuer"), text("subject"), text("audience"), text("custom_claims_json"));
+            let claims = keystore_studio_lib::jwt::JwtClaims {
+                issuer: &issuer,
+                subject: &subject,
+                audience: &audience,
+                validity_minutes: serde_json::from_value(input["validity_minutes"].clone()).map_err(|e| e.to_string())?,
+                custom_claims_json: &custom,
+            };
+            to_json(keystore_studio_lib::jwt::sign(&claims, &arg(args, "signerEntry")?, input["algorithm"].as_str())?)
+        }
+        "dh_params" => {
+            let bits: u32 = arg(args, "bits")?;
+            to_json(if s("mode") == "generate" { keystore_studio_lib::dh::generate(bits)? } else { keystore_studio_lib::dh::ffdhe(bits)? })
+        }
+        "import_key_pair" => {
+            let certificates = match args.get("certificates") {
+                Some(v) if !v.is_null() => Some(source("certificates")?),
+                _ => None,
+            };
+            let key_password = opt_arg::<String>(args, "keyPassword")?;
+            to_json(keystore_studio_lib::ops::import_key_pair(&s("alias"), &source("key")?, key_password.as_deref(), certificates.as_deref())?)
+        }
+        "export_keystore_csv" => {
+            let csv = keystore_studio_lib::export::inventory_csv(&arg(args, "ks")?);
+            let path = s("path");
+            keystore_studio_lib::util::write_atomic(std::path::Path::new(&path), csv.as_bytes())?;
+            Ok(serde_json::json!({ "path": path, "format": "CSV inventory", "byte_length": csv.len(), "text": null }))
+        }
+        "vault_change_master_key" => to_json(vault().change_master_key(&s("oldMasterKey"), &s("newMasterKey"))?),
+        "vault_reset" => to_json(vault().reset()?),
         other => Err(format!("ui_bridge does not implement '{other}'")),
     }
 }

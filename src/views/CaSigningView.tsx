@@ -1,6 +1,7 @@
+import { importCrl } from "../lib/crl";
 import React, { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Clock, Cpu, FileArchive, FileCheck2, FileSignature, FolderOpen, KeyRound, Plus, Save, ShieldCheck, Trash2, Unlock, XCircle } from "lucide-react";
-import type { CertificateInfo, CmsSignResult, CmsVerifyResult, CrlInfo, CsrInfo, DhParamsResult, JarSignResult, JwtVerifyResult, KeystoreEntry, OpenKeystore, RevokedCertEntry, SignedCertificateResult, TimestampInfo } from "../types/crypto";
+import { CheckCircle2, Clock, Cpu, FileArchive, FileCheck2, FileSignature, FolderOpen, KeyRound, Lock, Plus, Repeat, Save, ShieldCheck, Trash2, XCircle } from "lucide-react";
+import type { CertificateInfo, CmsSignResult, CmsVerifyResult, CrlInfo, CsrInfo, DhParamsResult, IssuanceTemplate, JarSignResult, JwtVerifyResult, KeystoreEntry, OpenKeystore, RevokedCertEntry, SignedCertificateResult, TimestampInfo } from "../types/crypto";
 import { api, errorMessage } from "../lib/api";
 import { FILTERS, baseName, pickFile, pickSavePath, safeFileStem } from "../lib/files";
 import { EXTENDED_KEY_USAGES, KEY_USAGES, cnOf, isCaEntry, splitList } from "../lib/keystore";
@@ -8,9 +9,17 @@ import { useStore } from "../state/store";
 import { Alert, Badge, Button, Card, Checkbox, CodeBlock, Page, PageHeader, Segmented, Select, Spinner, TextArea, TextInput, useToast } from "../components/ui";
 import { CertificateDetails } from "../components/CertificateView";
 import { TerminalHint } from "../components/Terminal";
+import { emptyIssueForm, fromExtensions, lines, toExtensions } from "../lib/issuance";
+import { TemplateBar } from "../components/Templates";
+import { IssueExtensionsFields } from "../components/IssueExtensions";
+import { FileOrPaste, ResultPane } from "../components/FileInput";
+import { RsaSignatureSelect, SignerSelect, usableKeyPair, useSelected, useSigners, type Candidate } from "../components/SignerSelect";
 import { useSaveText, useSavedToast } from "../components/EntryDialogs";
+import { EncryptTool } from "./signing/EncryptTool";
+import { ReissueTool } from "./signing/ReissueTool";
+import type { SigningToolId } from "../lib/signing";
 
-type Tool = "csr" | "crl" | "cms" | "jwt" | "jar" | "dh";
+type Tool = SigningToolId;
 
 /*
  * The last JAR request (a dropped or opened archive) each part acted on. Handled once, in module
@@ -18,19 +27,8 @@ type Tool = "csr" | "crl" | "cms" | "jwt" | "jar" | "dh";
  * every later visit jump to "Sign JAR".
  */
 let toolHandledNonce = 0;
+let signingHandledNonce = 0;
 let jarInputHandledNonce = 0;
-
-interface Candidate {
-  entry: KeystoreEntry;
-  ks: OpenKeystore;
-}
-
-function useSigners(filter: (e: KeystoreEntry) => boolean): Candidate[] {
-  const { keystores } = useStore();
-  return useMemo(() => keystores.flatMap((ks) => ks.entries.filter(filter).map((entry) => ({ entry, ks }))), [keystores]); // eslint-disable-line react-hooks/exhaustive-deps
-}
-
-const usableKeyPair = (e: KeystoreEntry) => e.entry_type === "KeyPair" && !e.locked && !!e.private_key_pem && ["RSA", "ECDSA", "Ed25519"].includes(e.algorithm);
 
 /// Shared TSA control. Returns the URL to pass to the signing call, or null to sign without a
 /// timestamp. Defaults come from Settings so the URL is typed once, not per signature.
@@ -96,130 +94,6 @@ const TimestampBadge: React.FC<{ ts?: TimestampInfo | null }> = ({ ts }) => {
   );
 };
 
-/** Key picker. A locked key pair can be chosen; it must be unlocked before it signs anything. */
-const SignerSelect: React.FC<{ label: string; candidates: Candidate[]; value: string; onChange: (id: string) => void; emptyHint: string; testId?: string; publicOnly?: boolean }> = ({
-  label,
-  candidates,
-  value,
-  onChange,
-  emptyHint,
-  testId,
-  publicOnly,
-}) => {
-  const { isKeyLocked, ensureKeyAccess } = useStore();
-  if (candidates.length === 0) {
-    return (
-      <Alert tone="info" title={label}>
-        {emptyHint}
-      </Alert>
-    );
-  }
-  const chosen = candidates.find((c) => c.entry.id === value);
-  const locked = !publicOnly && !!chosen && isKeyLocked(chosen.entry);
-  return (
-    <div className="space-y-2">
-      <Select label={label} value={value} onChange={(e) => onChange(e.target.value)} data-testid={testId}>
-        {candidates.map((c) => (
-          <option key={c.entry.id} value={c.entry.id}>
-            {c.entry.alias} — {c.entry.entry_type === "SecretKey" ? c.entry.algorithm : `${cnOf(c.entry.subject)} (${c.entry.algorithm})`} · {c.ks.name}
-            {!publicOnly && isKeyLocked(c.entry) ? " · locked" : ""}
-          </option>
-        ))}
-      </Select>
-      {locked && chosen && (
-        <Alert
-          tone="warning"
-          title={`'${chosen.entry.alias}' is locked`}
-          action={
-            <Button size="sm" icon={Unlock} onClick={() => ensureKeyAccess(chosen.ks.id, [chosen.entry.id])} data-testid={testId ? `${testId}-unlock` : undefined}>
-              Unlock…
-            </Button>
-          }
-        >
-          Enter its key password to sign with it.
-        </Alert>
-      )}
-    </div>
-  );
-};
-
-/** The chosen candidate, or null while none is chosen or the chosen key is still locked. */
-const useSelected = (candidates: Candidate[]) => {
-  const { isKeyLocked } = useStore();
-  const [id, setId] = useState("");
-  useEffect(() => {
-    if (!candidates.some((c) => c.entry.id === id)) setId((candidates.find((c) => !isKeyLocked(c.entry)) ?? candidates[0])?.entry.id ?? "");
-  }, [candidates, id]); // eslint-disable-line react-hooks/exhaustive-deps
-  const chosen = candidates.find((c) => c.entry.id === id) ?? null;
-  return [chosen && !isKeyLocked(chosen.entry) ? chosen : null, id, setId] as const;
-};
-
-const FileOrPaste: React.FC<{ label: string; path: string | null; setPath: (p: string | null) => void; text: string; setText: (t: string) => void; placeholder: string; filters: typeof FILTERS[keyof typeof FILTERS][]; rows?: number; testId?: string }> = ({
-  label,
-  path,
-  setPath,
-  text,
-  setText,
-  placeholder,
-  filters,
-  rows = 7,
-  testId,
-}) => (
-  <div>
-    <div className="flex items-center justify-between mb-1.5">
-      <span className="label !mb-0">{label}</span>
-      <Button
-        size="sm"
-        icon={FolderOpen}
-        onClick={async () => {
-          const p = await pickFile(`Select ${label.toLowerCase()}`, filters).catch(() => null);
-          if (p) {
-            setPath(p);
-            setText("");
-          }
-        }}
-      >
-        Choose file…
-      </Button>
-    </div>
-    {path ? (
-      <div className="flex items-center gap-2 rounded-control border border-line bg-surface-2 px-3 h-9 text-[13px]">
-        <span className="font-mono truncate flex-1" title={path}>
-          {path}
-        </span>
-        <button className="text-brand font-medium cursor-pointer" onClick={() => setPath(null)}>
-          Clear
-        </button>
-      </div>
-    ) : (
-      <TextArea mono rows={rows} placeholder={placeholder} value={text} onChange={(e) => setText(e.target.value)} data-testid={testId} />
-    )}
-  </div>
-);
-
-/**
- * The right-hand result column. The hint shows until there is a result. It sits at the top: the
- * column stretches to the height of the form beside it, and a vertically centred hint ended up
- * below the fold. `children` like `{result && …}` can be `false`, which is not "nothing" to `??`.
- */
-const ResultPane: React.FC<{ children?: React.ReactNode; empty: string }> = ({ children, empty }) => {
-  const hasContent = React.Children.toArray(children).length > 0;
-  return (
-    <div className="lg:col-span-7 bg-surface-2 rounded-card p-5 border border-line min-h-[320px] select-text">
-      {hasContent ? (
-        children
-      ) : (
-        <div className="pt-14 pb-8 px-6 flex flex-col items-center text-center" data-testid="result-empty">
-          <span className="w-10 h-10 rounded-card border border-line bg-surface shadow-card flex items-center justify-center text-muted mb-3" aria-hidden>
-            <FileCheck2 className="w-5 h-5" />
-          </span>
-          <p className="text-[13px] text-faint max-w-sm">{empty}</p>
-        </div>
-      )}
-    </div>
-  );
-};
-
 async function sha256OfPem(pemText: string): Promise<string> {
   const b64 = pemText.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
   const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -253,13 +127,50 @@ const SignCsrTool: React.FC = () => {
   const [isCa, setIsCa] = useState(false);
   const [pathLen, setPathLen] = useState("");
   const [extraSans, setExtraSans] = useState("");
+  const [issueForm, setIssueForm] = useState(emptyIssueForm);
   const [copySans, setCopySans] = useState(true);
   const [honorUsages, setHonorUsages] = useState(true);
+  const [signature, setSignature] = useState("SHA256");
   const [ku, setKu] = useState<string[]>([]);
   const [eku, setEku] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<SignedCertificateResult | null>(null);
   const [match, setMatch] = useState<{ entry: KeystoreEntry; ks: OpenKeystore } | null>(null);
+
+  const captureTemplate = () => ({
+    key: "",
+    validity_days: Math.min(36500, Math.max(1, Math.round(Number(days)) || 397)),
+    is_ca: isCa,
+    path_len: isCa && pathLen.trim() !== "" ? Number(pathLen) : null,
+    // While the request's own usage is honoured the form holds none of its own.
+    key_usage: honorUsages ? [] : ku,
+    extended_key_usage: honorUsages ? [] : eku,
+    organization: "",
+    organizational_unit: "",
+    locality: "",
+    state: "",
+    country: "",
+    crl_distribution_points: splitList(crlUrl),
+    ocsp_urls: splitList(ocspUrl),
+    ca_issuer_urls: splitList(caIssuerUrl),
+    extra: toExtensions(issueForm, isCa),
+  });
+  const applyTemplate = (t: IssuanceTemplate) => {
+    setDays(t.validity_days);
+    setNotBefore("");
+    setNotAfter("");
+    setIsCa(t.is_ca);
+    setPathLen(t.path_len == null ? "" : String(t.path_len));
+    // A template without usages leaves them to the request.
+    const own = t.is_ca || t.key_usage.length > 0 || t.extended_key_usage.length > 0;
+    setHonorUsages(!own);
+    setKu(t.key_usage);
+    setEku(t.extended_key_usage);
+    setCrlUrl(t.crl_distribution_points.join(", "));
+    setOcspUrl(t.ocsp_urls.join(", "));
+    setCaIssuerUrl(t.ca_issuer_urls.join(", "));
+    setIssueForm((f) => fromExtensions(t.extra, lines(f.otherNames)));
+  };
 
   const source = () => (path ? { path } : { text });
   useEffect(() => {
@@ -296,11 +207,13 @@ const SignCsrTool: React.FC = () => {
           validity_days: Number(days),
           is_ca: isCa,
           path_len: isCa && pathLen.trim() !== "" ? Number(pathLen) : null,
-          sans: splitList(extraSans),
+          sans: [...splitList(extraSans), ...lines(issueForm.otherNames)],
+          extra: toExtensions(issueForm, isCa),
           key_usage: honorUsages ? [] : ku,
           extended_key_usage: honorUsages ? [] : eku,
           copy_requested_sans: copySans,
           copy_requested_usages: honorUsages,
+          signature_hash: ca.entry.algorithm === "RSA" ? signature : null,
           not_before: notBefore,
           not_after: notAfter,
           crl_distribution_points: splitList(crlUrl),
@@ -348,6 +261,7 @@ const SignCsrTool: React.FC = () => {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
       <div className="lg:col-span-5 space-y-4">
+        <TemplateBar capture={captureTemplate} apply={applyTemplate} />
         <SignerSelect label="Issuing CA" candidates={cas} value={caId} onChange={setCaId} emptyHint="Open a keystore that contains a CA key pair (or generate one with Add entry → Generate CA key pair)." testId="csr-ca" />
         <FileOrPaste label="Certificate signing request" path={path} setPath={setPath} text={text} setText={setText} placeholder="-----BEGIN CERTIFICATE REQUEST-----" filters={[FILTERS.csr]} testId="sign-csr-input" />
         {info && (
@@ -363,6 +277,7 @@ const SignCsrTool: React.FC = () => {
             <div className="text-faint">
               Requested key usage: {usageLabels(info.key_usage, KEY_USAGES)}. Extended: {usageLabels(info.extended_key_usage, EXTENDED_KEY_USAGES)}.
             </div>
+            {info.challenge_password && <div className="text-faint">Carries a challenge password.</div>}
           </div>
         )}
         <TextInput label="Subject" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Taken from the CSR" hint="Edit to override the requested subject." className="font-mono !text-[12px]" />
@@ -420,6 +335,8 @@ const SignCsrTool: React.FC = () => {
             )}
           </div>
         )}
+        {ca?.entry.algorithm === "RSA" && <RsaSignatureSelect value={signature} onChange={setSignature} testId="sign-csr-signature" />}
+        <IssueExtensionsFields value={issueForm} onChange={setIssueForm} isCa={isCa} />
         <div className="flex gap-2">
           <Button onClick={inspect} disabled={!path && !text.trim()}>
             Inspect CSR
@@ -435,6 +352,15 @@ const SignCsrTool: React.FC = () => {
             {match && (
               <Alert tone="info" title={`This certificate belongs to '${match.entry.alias}' in ${match.ks.name}`} action={<Button size="sm" variant="primary" onClick={install} data-testid="install-issued">Install</Button>}>
                 Install it as the CA reply to replace the self-signed certificate.
+              </Alert>
+            )}
+            {!!result.not_copied?.length && (
+              <Alert tone="warning" title="Requested extensions that were not copied">
+                <ul className="mt-1 space-y-0.5 list-disc pl-4 break-all" data-testid="sign-csr-not-copied">
+                  {result.not_copied.map((x) => (
+                    <li key={x}>{x}</li>
+                  ))}
+                </ul>
               </Alert>
             )}
             <CertificateDetails cert={result.certificate} />
@@ -492,6 +418,7 @@ const CrlTool: React.FC = () => {
   const [revoked, setRevoked] = useState<RevokedCertEntry[]>([]);
   const [serial, setSerial] = useState("");
   const [reason, setReason] = useState("keyCompromise");
+  const [signature, setSignature] = useState("SHA256");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<CrlInfo | null>(null);
   const [ledger, setLedger] = useState<{ serial: string; subject: string; ski: string; not_after: string; profile: string; issuer_ski: string }[]>([]);
@@ -534,7 +461,7 @@ const CrlTool: React.FC = () => {
     if (!ca) return;
     setBusy(true);
     try {
-      const res = await api.generateCrl(ca.entry, Number(days), Number(crlNumber), revoked);
+      const res = await api.generateCrl(ca.entry, Number(days), Number(crlNumber), revoked, ca.entry.algorithm === "RSA" ? signature : null);
       setResult(res);
       setCrlNumber(Number(crlNumber) + 1);
       toast.success(`Issued CRL #${res.crl_number} with ${res.revoked_entries.length} revoked certificate(s).`);
@@ -554,8 +481,11 @@ const CrlTool: React.FC = () => {
         </div>
         <div>
           <span className="label">Revoked certificates</span>
-          <div className="flex gap-2">
-            <TextInput placeholder="Serial number (hex)" value={serial} onChange={(e) => setSerial(e.target.value)} className="font-mono" data-testid="crl-serial" />
+          {/* Wraps in the narrow column, so the serial number never shrinks to a sliver. */}
+          <div className="flex flex-wrap gap-2">
+            <div className="flex-1 basis-full">
+              <TextInput aria-label="Serial number to revoke" placeholder="Serial number (hex)" value={serial} onChange={(e) => setSerial(e.target.value)} className="font-mono" data-testid="crl-serial" />
+            </div>
             <Select value={reason} onChange={(e) => setReason(e.target.value)} className="!w-44">
               {CRL_REASONS.map((r) => (
                 <option key={r}>{r}</option>
@@ -567,10 +497,14 @@ const CrlTool: React.FC = () => {
                 const path = await pickFile("Open a CRL", [FILTERS.crl]).catch(() => null);
                 if (!path) return;
                 try {
-                  const crl = await api.readCrl({ path });
-                  setRevoked(crl.revoked_entries);
-                  setCrlNumber(Number(crl.crl_number ?? 0) + 1);
-                  toast.success(`Loaded ${crl.revoked_entries.length} revocation(s). The next CRL number is ${Number(crl.crl_number ?? 0) + 1}.`);
+                  const issuer = ca?.entry.certificate_chain[0]?.pem;
+                  if (!issuer) return toast.error("Choose the issuing CA first, so the CRL can be checked against it.");
+                  const crl = await api.readCrl({ path }, issuer);
+                  const imported = importCrl(crl, ca.entry.alias, Number(crlNumber));
+                  if ("error" in imported) return toast.error(imported.error);
+                  setRevoked(imported.revoked);
+                  setCrlNumber(imported.next);
+                  toast.success(`Loaded ${imported.revoked.length} revocation(s). The next CRL number is ${imported.next}.`);
                 } catch (err) {
                   toast.error(errorMessage(err));
                 }
@@ -631,6 +565,7 @@ const CrlTool: React.FC = () => {
             {revoked.length === 0 && <li className="text-[13px] text-faint">No revoked certificates — the CRL will be empty, which is valid.</li>}
           </ul>
         </div>
+        {ca?.entry.algorithm === "RSA" && <RsaSignatureSelect value={signature} onChange={setSignature} testId="crl-signature" />}
         <Button variant="primary" className="w-full" onClick={generate} disabled={busy || !ca} data-testid="crl-generate">
           {busy && <Spinner />} Sign CRL with {ca?.entry.alias ?? "CA"}
         </Button>
@@ -788,6 +723,7 @@ const CmsTool: React.FC = () => {
 
 const JwtTool: React.FC = () => {
   const toast = useToast();
+  const { openToolbox } = useStore();
   const signers = useSigners((e) => usableKeyPair(e) || (e.entry_type === "SecretKey" && !e.locked && (e.algorithm.startsWith("Hmac") || e.algorithm === "AES")));
   const [signer, signerId, setSignerId] = useSelected(signers);
   const [algs, setAlgs] = useState<string[]>([]);
@@ -857,9 +793,14 @@ const JwtTool: React.FC = () => {
       <ResultPane empty="Sign a JWT with a keystore key, or paste a token to verify it against the selected key.">
         <div className="space-y-3">
           <TextArea label="Token" mono rows={5} value={token} onChange={(e) => setToken(e.target.value)} placeholder="eyJhbGciOi…" className="break-all" data-testid="jwt-token" />
-          <Button onClick={verify} disabled={!token.trim() || !signer} data-testid="jwt-verify">
-            Verify with {signer?.entry.alias ?? "key"}
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={verify} disabled={!token.trim() || !signer} data-testid="jwt-verify">
+              Verify with {signer?.entry.alias ?? "key"}
+            </Button>
+            <Button variant="ghost" onClick={() => openToolbox("jwt")} data-testid="jwt-open-external">
+              Open the JWT encoder and decoder…
+            </Button>
+          </div>
           {verifyResult && (
             <>
               <Alert tone={verifyResult.valid ? "success" : "danger"}>{verifyResult.message}</Alert>
@@ -878,7 +819,7 @@ const JwtTool: React.FC = () => {
 // ====================================================================================== JAR
 
 const JarTool: React.FC = () => {
-  const { jarRequest, settings } = useStore();
+  const { jarRequest, settings, openToolbox } = useStore();
   const toast = useToast();
   const savedToast = useSavedToast();
   const signers = useSigners(usableKeyPair);
@@ -926,10 +867,13 @@ const JarTool: React.FC = () => {
             {input && <span className="font-mono text-[12px] text-muted truncate">{input}</span>}
           </div>
         </div>
-        <Alert tone="info">The original archive is never modified; you choose where to write the signed copy. Existing signatures are replaced.</Alert>
+        <Alert tone="info">The original archive is never modified; you choose where to write the signed copy. Existing signatures, including other signers', are replaced. Other manifest attributes are kept.</Alert>
         {timestamping.control}
         <Button variant="primary" className="w-full" onClick={sign} disabled={busy || !signer || !input} data-testid="jar-sign">
           {busy && <Spinner />} Sign archive…
+        </Button>
+        <Button className="w-full" icon={ShieldCheck} onClick={() => openToolbox("jar", result?.output_path ?? input ?? undefined)} disabled={!input} data-testid="jar-open-verify">
+          Verify {result ? "the signed archive" : "this archive"}…
         </Button>
         <TerminalHint command={`jarsigner -verify -verbose -certs "${result?.output_path ?? "app-signed.jar"}"`} label="Verify" />
       </div>
@@ -939,6 +883,11 @@ const JarTool: React.FC = () => {
             <Alert tone="success" title="Archive signed">
               {result.entries_signed} entries · {result.signature_algorithm} · {result.signature_file_name}
             </Alert>
+            {!!result.removed_signatures?.length && (
+              <Alert tone="warning" title="Earlier signatures were removed">
+                <span className="break-all" data-testid="jar-removed-signatures">{result.removed_signatures.join(", ")}</span>
+              </Alert>
+            )}
             <TimestampBadge ts={result.timestamp} />
             <CodeBlock label="META-INF/MANIFEST.MF" value={result.manifest_preview} maxHeight={260} />
           </div>
@@ -1012,8 +961,14 @@ const DhTool: React.FC = () => {
 // ==================================================================================== page
 
 export const CaSigningView: React.FC = () => {
-  const { jarRequest, keystores, openFiles } = useStore();
+  const { jarRequest, signingRequest, keystores, openFiles } = useStore();
   const [tool, setTool] = useState<Tool>(() => (jarRequest && jarRequest.nonce !== toolHandledNonce ? "jar" : "csr"));
+  // A request from the command palette, taken once.
+  useEffect(() => {
+    if (!signingRequest || signingRequest.nonce === signingHandledNonce) return;
+    signingHandledNonce = signingRequest.nonce;
+    setTool(signingRequest.tool);
+  }, [signingRequest]);
   useEffect(() => {
     if (!jarRequest || jarRequest.nonce === toolHandledNonce) return;
     toolHandledNonce = jarRequest.nonce;
@@ -1030,8 +985,10 @@ export const CaSigningView: React.FC = () => {
           onChange={setTool}
           options={[
             { value: "csr", label: <><FileSignature className="w-3.5 h-3.5" /> Sign CSR</> },
+            { value: "reissue", label: <><Repeat className="w-3.5 h-3.5" /> Re-issue</>, testId: "signing-tab-reissue" },
             { value: "crl", label: <><ShieldCheck className="w-3.5 h-3.5" /> Issue CRL</> },
             { value: "cms", label: <><FileCheck2 className="w-3.5 h-3.5" /> CMS / PKCS#7</> },
+            { value: "encrypt", label: <><Lock className="w-3.5 h-3.5" /> Encrypt</>, testId: "signing-tab-encrypt" },
             { value: "jwt", label: <><KeyRound className="w-3.5 h-3.5" /> JWT</> },
             { value: "jar", label: <><FileArchive className="w-3.5 h-3.5" /> Sign JAR</> },
             { value: "dh", label: <><Cpu className="w-3.5 h-3.5" /> DH parameters</> },
@@ -1045,8 +1002,10 @@ export const CaSigningView: React.FC = () => {
       )}
       <Card className="p-6">
         {tool === "csr" && <SignCsrTool />}
+        {tool === "reissue" && <ReissueTool />}
         {tool === "crl" && <CrlTool />}
         {tool === "cms" && <CmsTool />}
+        {tool === "encrypt" && <EncryptTool />}
         {tool === "jwt" && <JwtTool />}
         {tool === "jar" && <JarTool />}
         {tool === "dh" && <DhTool />}

@@ -152,6 +152,7 @@ pub fn certificates_with_chain(data: &[u8], extra: &[u8], target: &str, order: b
         "pkcs7_pem" => (to_pem("PKCS7", &cms::certs_only(&certs)).into_bytes(), true, "PKCS#7 certificate bundle (PEM)", "p7b", n),
         "pkcs7_der" => (cms::certs_only(&certs), false, "PKCS#7 certificate bundle (DER)", "p7b", n),
         "pkipath" => (pkipath_der(&certs), false, "PkiPath (DER)", "pkipath", n),
+        "text" => (crate::certtext::render_all(&certs)?.into_bytes(), true, "Text description (openssl x509 -text style)", "txt", n),
         other => return Err(format!("unknown certificate format '{other}'")),
     };
     Ok(Output { bytes, text, sensitive: false, format: format.into(), extension, count, notes })
@@ -162,7 +163,8 @@ pub fn certificates_with_chain(data: &[u8], extra: &[u8], target: &str, order: b
 // ------------------------------------------------------------------------------------------------
 
 /// Target identifiers accepted by [`private_key`].
-pub const KEY_TARGETS: &[&str] = &["pkcs8_pem", "pkcs8_der", "pkcs8_encrypted_pem", "pkcs8_encrypted_der", "pkcs8_encrypted_3des_pem", "traditional_pem", "traditional_der", "openssh", "jwk"];
+pub const KEY_TARGETS: &[&str] =
+    &["pkcs8_pem", "pkcs8_der", "pkcs8_encrypted_pem", "pkcs8_encrypted_der", "pkcs8_encrypted_3des_pem", "traditional_pem", "traditional_der", "openssh", "ppk", "ppk2", "pvk", "jwk"];
 
 /// Re-encodes a private key. `password` decrypts the input; `out_password` encrypts the output
 /// for the encrypted targets (and, when given, the OpenSSH one). `comment` labels an OpenSSH key.
@@ -188,6 +190,9 @@ pub fn private_key(data: &[u8], password: Option<&str>, target: &str, out_passwo
             (to_pem("ENCRYPTED PRIVATE KEY", &der).into_bytes(), true, "Encrypted PKCS#8 private key (PEM, legacy 3DES)", "key", true)
         }
         "openssh" => (openssh::encode_private_key(&key, comment, out_password)?.into_bytes(), true, "OpenSSH private key", "key", out_password.is_some()),
+        "ppk" => (crate::ppk::encode(&key, comment, out_password, 3)?.into_bytes(), true, "PuTTY private key (PPK version 3)", "ppk", out_password.is_some()),
+        "ppk2" => (crate::ppk::encode(&key, comment, out_password, 2)?.into_bytes(), true, "PuTTY private key (PPK version 2, for PuTTY older than 0.75)", "ppk", out_password.is_some()),
+        "pvk" => (crate::pvk::encode(&key, out_password)?, false, "Microsoft PVK private key (RSA)", "pvk", out_password.is_some()),
         "traditional_pem" => (traditional()?.0.into_bytes(), true, "PKCS#1 / SEC1 private key (PEM)", "key", false),
         "traditional_der" => (traditional()?.1, false, "PKCS#1 / SEC1 private key (DER)", "der", false),
         "jwk" => (serde_json::to_string_pretty(&key.private_jwk()?).map_err(e)?.into_bytes(), true, "JSON Web Key (private)", "jwk.json", false),
@@ -263,6 +268,16 @@ pub fn spki_from_any(data: &[u8], password: Option<&str>) -> Res<(Vec<u8>, &'sta
             }
         }
         return Err("no certificate, request or key found in the PEM data".into());
+    }
+    if crate::pvk::looks_like_pvk(data) {
+        return Ok((PrivateKey::from_bytes(data, password)?.public_key_der()?, "the PVK private key"));
+    }
+    if crate::spkac::base64_of(trimmed).is_some() {
+        return Ok((crate::spkac::parse_text(trimmed)?.spki, "the SPKAC"));
+    }
+    if crate::ppk::looks_like_ppk(data) {
+        // The public half sits in the clear, so an encrypted key needs no password here.
+        return Ok((openssh::spki_from_blob(&crate::ppk::Envelope::parse(trimmed)?.public_blob)?, "the PuTTY key"));
     }
     if trimmed.starts_with('{') {
         return Ok((spki_from_jwk(trimmed)?, "the JWK"));
@@ -597,7 +612,7 @@ mod tests {
     }
 
     fn csr_of(e: &KeystoreEntry) -> String {
-        crate::ops::generate_csr(e, &crate::model::CsrOptions { subject_dn: None, sans: None, signature_hash: None }).unwrap().csr_pem
+        crate::ops::generate_csr(e, &crate::model::CsrOptions { subject_dn: None, sans: None, signature_hash: None, challenge_password: None }).unwrap().csr_pem
     }
 
     fn chain_pem(e: &KeystoreEntry) -> String {
@@ -663,13 +678,24 @@ mod tests {
                     assert!(r.is_err(), "Ed25519 has no traditional form");
                     continue;
                 }
+                if alg != "RSA" && *target == "pvk" {
+                    assert!(r.is_err(), "PVK holds RSA keys only");
+                    continue;
+                }
                 let out = r.unwrap_or_else(|err| panic!("{alg} {target}: {err}"));
                 assert!(out.sensitive);
                 if *target == "jwk" {
                     continue;
                 }
-                let pw = (target.contains("encrypted") || *target == "openssh").then_some("out-pw-1");
+                let pw = (target.contains("encrypted") || ["openssh", "ppk", "ppk2", "pvk"].contains(target)).then_some("out-pw-1");
                 let back = PrivateKey::from_bytes(&out.bytes, pw).unwrap_or_else(|err| panic!("{alg} {target} does not read back: {err}"));
+                if alg == "RSA" && target.starts_with("ppk") {
+                    // PuTTY keeps the larger prime first, so the encoding may swap p and q.
+                    let before = PrivateKey::from_bytes(src.as_bytes(), None).unwrap().private_jwk().unwrap();
+                    let after = back.private_jwk().unwrap();
+                    assert_eq!((&after["n"], &after["d"]), (&before["n"], &before["d"]), "{target}");
+                    continue;
+                }
                 assert_eq!(back.to_pkcs8_der().unwrap(), original, "{alg} {target}");
             }
         }

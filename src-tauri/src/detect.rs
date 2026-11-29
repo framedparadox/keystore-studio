@@ -4,7 +4,7 @@
 use crate::keys::{self, PrivateKey};
 use crate::model::{DetectionResult, KeyInfo};
 use crate::util::*;
-use crate::{cms, convert, jwt, keystore, openssh, x509};
+use crate::{cms, convert, jwt, keystore, openssh, sshcert, x509};
 
 fn base(bytes: &[u8]) -> DetectionResult {
     DetectionResult { sha256: colon_hex(&sha256(bytes)), byte_length: bytes.len(), ..Default::default() }
@@ -19,6 +19,7 @@ fn chain_warnings(certs: &[crate::model::CertificateInfo], ders: &[Vec<u8>]) -> 
         } else if c.days_remaining <= 30 {
             w.push(format!("'{cn}' expires in {} days", c.days_remaining));
         }
+        w.extend(c.key_weaknesses.iter().map(|k| format!("'{cn}': {k}")));
         if c.public_key_algorithm == "RSA" && c.key_size < 2048 {
             w.push(format!("'{cn}' uses a weak {}-bit RSA key", c.key_size));
         }
@@ -73,6 +74,9 @@ fn private_result(mut r: DetectionResult, key: &PrivateKey, title: &str, format:
     if !encrypted {
         r.warnings.push("this private key is not encrypted".into());
     }
+    if let Ok(spki) = key.public_key_der() {
+        r.warnings.extend(weakness_warnings(&spki));
+    }
     let mut info = key_info_private(key, format);
     info.encrypted = encrypted;
     r.key = Some(info);
@@ -103,14 +107,102 @@ fn locked_key_result(mut r: DetectionResult, title: &str, format: &str, protecti
     r
 }
 
+fn weakness_warnings(spki: &[u8]) -> impl Iterator<Item = String> {
+    crate::weakkey::check_spki(spki).into_iter().map(|w| format!("{}: {}", w.title, w.detail))
+}
+
+/// The one-line summary of a public key. A post-quantum key's size is told in bytes.
+fn describe_public(r: &mut DetectionResult, info: &KeyInfo, spki: &[u8]) {
+    r.summary = if keys::public_key_info(spki).is_ok_and(|i| i.is_post_quantum) {
+        r.warnings.push("post-quantum support is experimental: signatures are verified, nothing is signed or generated".into());
+        format!("{} public key ({} bytes)", info.algorithm, info.key_size / 8)
+    } else {
+        format!("{} {}-bit public key", info.algorithm, info.key_size)
+    };
+}
+
 fn public_result(mut r: DetectionResult, spki: &[u8], title: &str, format: &str) -> Res<DetectionResult> {
     let info = key_info_public(spki, format)?;
+    r.warnings.extend(weakness_warnings(spki));
     r.kind = "public_key".into();
     r.title = title.into();
     r.format = format.into();
-    r.summary = format!("{} {}-bit public key", info.algorithm, info.key_size);
+    describe_public(&mut r, &info, spki);
     r.key = Some(info);
     Ok(r)
+}
+
+/// A PuTTY key file. The public key and comment are readable without the password.
+fn ppk_result(r: DetectionResult, text: &str, password: Option<&str>) -> Res<DetectionResult> {
+    let envelope = crate::ppk::Envelope::parse(text)?;
+    let title = format!("PuTTY private key (PPK version {})", envelope.version);
+    let format = "PuTTY PPK";
+    let spki = openssh::spki_from_blob(&envelope.public_blob).ok();
+    let password = password.filter(|p| !p.is_empty());
+    let mut res = match (envelope.encrypted, envelope.open(password)) {
+        (encrypted, Ok(opened)) => private_result(r, &opened.key, &title, format, encrypted),
+        (true, Err(err)) => {
+            let mut locked = locked_key_result(r, &title, format, &envelope.protection(), spki.as_deref());
+            if password.is_some() {
+                locked.warnings.push(err);
+            }
+            locked
+        }
+        (false, Err(err)) => return Err(err),
+    };
+    if !envelope.comment.is_empty() {
+        res.summary.push_str(&format!(" — {}", envelope.comment));
+    }
+    if envelope.version == 2 && envelope.encrypted {
+        res.warnings.push("PPK version 2 derives its key with one round of SHA-1, so its password is cheap to guess; save it as version 3".into());
+    }
+    Ok(res)
+}
+
+fn pvk_result(r: DetectionResult, bytes: &[u8], password: Option<&str>) -> Res<DetectionResult> {
+    let title = "Microsoft PVK private key";
+    let encrypted = crate::pvk::is_encrypted(bytes);
+    let password = password.filter(|p| !p.is_empty());
+    let mut res = match crate::pvk::decode(bytes, password) {
+        Ok(key) => private_result(r, &key, title, "PVK", encrypted),
+        Err(err) if encrypted => {
+            let mut locked = locked_key_result(r, title, "PVK", "RC4 under one round of SHA-1", None);
+            if password.is_some() {
+                locked.warnings.push(err);
+            }
+            locked
+        }
+        Err(err) => return Err(err),
+    };
+    if encrypted {
+        res.warnings.push("PVK encryption (RC4, one round of SHA-1) gives little protection; convert the key to encrypted PKCS#8".into());
+    }
+    Ok(res)
+}
+
+fn spkac_result(mut r: DetectionResult, spkac: crate::spkac::Spkac, format: &str) -> DetectionResult {
+    let info = key_info_public(&spkac.spki, format).ok();
+    r.kind = "public_key".into();
+    r.title = "Netscape SPKAC".into();
+    r.format = format.into();
+    let signature = match spkac.signature_valid {
+        Some(true) => "signature valid",
+        Some(false) => "signature INVALID",
+        None => "signature not checked",
+    };
+    let size = info.as_ref().map(|i| format!("{} {}-bit public key", i.algorithm, i.key_size)).unwrap_or_else(|| "public key".into());
+    // The challenge is someone else's text: control characters are not shown as they are.
+    let challenge: String = spkac.challenge.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).take(200).collect();
+    r.summary = format!("{size}, challenge \"{challenge}\", {} {signature}", spkac.signature_algorithm);
+    if spkac.signature_valid == Some(false) {
+        r.warnings.push("the signature does not verify: the structure was altered".into());
+    }
+    if spkac.signature_algorithm.starts_with("MD5") {
+        r.warnings.push("signed with MD5, which is broken; the signature shows little".into());
+    }
+    r.warnings.extend(weakness_warnings(&spkac.spki));
+    r.key = info;
+    r
 }
 
 fn pbe_description(der: &[u8]) -> String {
@@ -131,7 +223,7 @@ fn certificates_result(mut r: DetectionResult, ders: Vec<Vec<u8>>, format: &str)
             x509::cn_of(&c.issuer),
             c.valid_to,
             c.public_key_algorithm,
-            if c.self_signed { ", self-signed" } else { "" }
+            if c.self_signed || c.self_signature_unverified { ", self-signed" } else { "" }
         );
     } else {
         r.kind = "certificate_chain".into();
@@ -177,6 +269,9 @@ fn examine_der(bytes: &[u8], password: Option<&str>, format: &str) -> Res<Detect
         }
         return Ok(res);
     }
+    if let Ok(spkac) = crate::spkac::parse(bytes) {
+        return Ok(spkac_result(r, spkac, format));
+    }
     if let Ok(csr) = x509::parse_csr(bytes) {
         r.kind = "csr".into();
         r.title = "Certificate signing request (PKCS#10)".into();
@@ -191,6 +286,9 @@ fn examine_der(bytes: &[u8], password: Option<&str>, format: &str) -> Res<Detect
             r.warnings.push("the request's self-signature does not verify; it was altered or corrupted".into());
         } else if !csr.signature_checked {
             r.warnings.push(format!("the request is signed with {}, which Keystore Studio cannot verify, so it cannot be signed here", csr.signature_algorithm));
+        }
+        if let Ok(parts) = x509::csr_parts(bytes) {
+            r.warnings.extend(weakness_warnings(&parts.spki));
         }
         r.csr = Some(csr);
         return Ok(r);
@@ -272,11 +370,20 @@ pub fn examine(bytes: &[u8], password: Option<&str>) -> Res<DetectionResult> {
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Err("nothing to examine — paste or open some data first".into());
     }
+    if crate::pvk::looks_like_pvk(bytes) {
+        return pvk_result(base(bytes), bytes, password);
+    }
     if !looks_textual(bytes) {
         return examine_der(bytes, password, "DER (binary)");
     }
     let text = String::from_utf8_lossy(bytes).to_string();
     let trimmed = text.trim();
+    if crate::ppk::looks_like_ppk(bytes) {
+        return ppk_result(base(bytes), trimmed, password);
+    }
+    if crate::spkac::base64_of(trimmed).is_some() {
+        return Ok(spkac_result(base(bytes), crate::spkac::parse_text(trimmed)?, "SPKAC= line"));
+    }
     let blocks = pem_blocks(trimmed);
     if !blocks.is_empty() {
         let mut r = base(bytes);
@@ -346,10 +453,11 @@ pub fn examine(bytes: &[u8], password: Option<&str>) -> Res<DetectionResult> {
             "PUBLIC KEY" | "RSA PUBLIC KEY" => {
                 let spki = keys::public_key_from_bytes(trimmed.as_bytes())?;
                 let info = key_info_public(&spki, if first.tag == "RSA PUBLIC KEY" { "PKCS#1" } else { "SubjectPublicKeyInfo" })?;
+                r.warnings.extend(weakness_warnings(&spki));
                 r.kind = "public_key".into();
                 r.title = "Public key".into();
                 r.format = "PEM".into();
-                r.summary = format!("{} {}-bit public key", info.algorithm, info.key_size);
+                describe_public(&mut r, &info, &spki);
                 r.key = Some(info);
                 return Ok(r);
             }
@@ -427,7 +535,37 @@ pub fn examine(bytes: &[u8], password: Option<&str>) -> Res<DetectionResult> {
                 r.kind = "public_key".into();
                 r.title = "OpenSSH certificate".into();
                 r.format = "OpenSSH".into();
-                r.summary = format!("{kind} — an OpenSSH certificate, which is not X.509. Inspect it with ssh-keygen -L -f <file>.");
+                match sshcert::parse_line(line) {
+                    Ok(cert) => {
+                        r.summary = format!(
+                            "{} certificate '{}' for {}, valid {} to {}",
+                            if cert.certificate_type == "host" { "Host" } else { "User" },
+                            cert.key_id,
+                            if cert.principals.is_empty() { "any principal".to_string() } else { cert.principals.join(", ") },
+                            cert.valid_after,
+                            cert.valid_before
+                        );
+                        if cert.principals.is_empty() {
+                            r.warnings.push("the certificate names no principals, so it is valid for any".into());
+                        }
+                        match cert.validity.as_str() {
+                            "expired" => r.warnings.push("this certificate has expired".into()),
+                            "not-yet-valid" => r.warnings.push("this certificate is not valid yet".into()),
+                            _ => {}
+                        }
+                        match cert.signature_valid {
+                            Some(false) => r.warnings.push("the CA signature does not verify: the certificate was altered or is corrupt".into()),
+                            None => r.warnings.push(format!("the CA signature ({}) cannot be checked here", cert.signature_algorithm)),
+                            Some(true) if cert.signature_algorithm == "ssh-rsa" => r.warnings.push("the CA signed with ssh-rsa (SHA-1), which OpenSSH 8.8 and later refuse by default".into()),
+                            Some(true) => {}
+                        }
+                        r.ssh_certificate = Some(cert);
+                    }
+                    Err(err) => {
+                        r.summary = format!("{kind}, which could not be read");
+                        r.warnings.push(err);
+                    }
+                }
                 return Ok(r);
             }
             return Ok(match openssh::spki_from_line(line) {
@@ -515,6 +653,7 @@ mod tests {
             crl_distribution_points: vec![],
             ocsp_urls: vec![],
             ca_issuer_urls: vec![],
+            extra: Default::default(),
         };
         let e = crate::ops::generate_key_pair(&input, None).unwrap();
         let der = pem::parse(e.certificate_chain[0].pem.as_bytes()).unwrap().contents().to_vec();
@@ -631,6 +770,7 @@ mod tests {
             crl_distribution_points: vec![],
             ocsp_urls: vec![],
             ca_issuer_urls: vec![],
+            extra: Default::default(),
         };
         let e = crate::ops::generate_key_pair(&input, None).unwrap();
         let cert = examine(e.certificate_chain[0].pem.as_bytes(), None).unwrap();
@@ -640,7 +780,7 @@ mod tests {
         assert_eq!(key.key.unwrap().algorithm, "ECDSA");
         let der = pem::parse(e.certificate_chain[0].pem.as_bytes()).unwrap().contents().to_vec();
         assert_eq!(examine(&der, None).unwrap().kind, "certificate");
-        let csr = crate::ops::generate_csr(&e, &crate::model::CsrOptions { subject_dn: None, sans: None, signature_hash: None }).unwrap();
+        let csr = crate::ops::generate_csr(&e, &crate::model::CsrOptions { subject_dn: None, sans: None, signature_hash: None, challenge_password: None }).unwrap();
         let r = examine(csr.csr_pem.as_bytes(), None).unwrap();
         assert_eq!(r.kind, "csr");
         assert!(r.csr.unwrap().signature_valid);

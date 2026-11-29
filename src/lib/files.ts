@@ -9,11 +9,12 @@ export interface FileFilter {
 export const FILTERS = {
   keystores: { name: "Keystores", extensions: ["p12", "pfx", "jks", "jceks", "bks", "uber", "bcfks", "keystore", "ks", "truststore"] },
   certificates: { name: "Certificates", extensions: ["pem", "crt", "cer", "der", "p7b", "p7c", "pkipath", "txt"] },
-  keys: { name: "Private keys", extensions: ["pem", "key", "der", "p8", "jwk", "json", "txt", "pub"] },
+  keys: { name: "Private keys", extensions: ["pem", "key", "der", "p8", "jwk", "json", "txt", "pub", "ppk", "pvk"] },
   csr: { name: "Certificate requests", extensions: ["csr", "pem", "req", "der", "txt"] },
   crl: { name: "CRLs", extensions: ["crl", "pem", "der"] },
   cms: { name: "Signatures", extensions: ["p7s", "p7m", "pem", "der", "sig"] },
   jar: { name: "Java archives", extensions: ["jar", "war", "ear", "apk", "zip"] },
+  apps: { name: "Apps and Windows programs", extensions: ["apk", "exe", "dll", "sys", "efi"] },
   any: { name: "All files", extensions: ["*"] },
 } satisfies Record<string, FileFilter>;
 

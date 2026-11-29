@@ -1,23 +1,26 @@
 import React, { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
-import { CheckCircle2, Clipboard, FileBadge, FileSearch, FolderOpen, GitCompare, Globe, Network, Plus, Save, SearchCode, Sparkles, XCircle } from "lucide-react";
+import { CalendarClock, CheckCircle2, Clipboard, FileBadge, FileSearch, FolderOpen, GitCompare, Globe, Network, Plus, Radar, Save, ScrollText, SearchCode, Sparkles, XCircle } from "lucide-react";
 import type { CertificateInfo, ConnectionTest, DetectionResult, KeystoreEntry, TlsInspectionResult } from "../types/crypto";
 import { api, errorMessage } from "../lib/api";
 import { FILTERS, baseName, pickFile, safeFileStem } from "../lib/files";
-import { cnOf } from "../lib/keystore";
+import { cnOf, keySizeLabel } from "../lib/keystore";
 import { connectTarget, parseTlsTarget } from "../lib/net";
+import type { ExamineMode } from "../lib/inspect";
+import { CtPanel } from "./examine/CtPanel";
+import { ScanPanel } from "./examine/ScanPanel";
+import { EndpointsPanel } from "./examine/EndpointsPanel";
+import { TlsPanel, useImportCert, type TlsSeed } from "./examine/TlsPanel";
 import { useStore } from "../state/store";
 import { Alert, Badge, Button, Card, CodeBlock, EmptyState, IconButton, Page, PageHeader, PasswordInput, Segmented, Select, Spinner, TextArea, TextInput, useToast } from "../components/ui";
 import { ChainValidation, CertificateDetails, ChainView, TrustBanner, WarningList } from "../components/CertificateView";
 import { TerminalHint } from "../components/Terminal";
+import { SshCertificateView } from "../components/SshCertificateView";
 import { useSaveText } from "../components/EntryDialogs";
 import { useAddCertificateToKeystore, useKeepCertificates } from "../components/CertificateDialogs";
 import { shortcutLabel } from "../lib/platform";
 import { nullInput } from "../lib/platform";
 
-type Mode = "tls" | "connection" | "decode" | "compare";
-/** A host and port handed to the TLS panel to inspect at once (from a connection test). */
-type TlsSeed = { host: string; port: number };
 
 /*
  * The last examine request (a dropped or opened file) each part acted on. A request is handled
@@ -26,117 +29,7 @@ type TlsSeed = { host: string; port: number };
  */
 let modeHandledNonce = 0;
 let decodeHandledNonce = 0;
-
-/** "Add to keystore" for certificates found while examining: the active keystore, when it can be edited. */
-function useImportCert() {
-  const { activeKeystore } = useStore();
-  const { add } = useAddCertificateToKeystore();
-  const target = activeKeystore && !activeKeystore.sealed ? activeKeystore : null;
-  return { target, importCert: (cert: CertificateInfo) => (target ? add(cert, target.id) : Promise.resolve()) };
-}
-
-// ====================================================================================== TLS
-
-const TlsPanel: React.FC<{ seed?: TlsSeed | null; onSeedUsed?: () => void }> = ({ seed, onSeedUsed }) => {
-  const saveText = useSaveText();
-  const keep = useKeepCertificates();
-  const { target, importCert } = useImportCert();
-  const [host, setHost] = useState(seed?.host ?? "");
-  const [port, setPort] = useState(seed?.port ?? 443);
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<TlsInspectionResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // What the engine will connect to: a URL or host:port typed into Host wins over the Port field.
-  const endpoint = host.trim() ? parseTlsTarget(host, Number(port) || 443) : null;
-  const shown = endpoint ?? { host: "example.com", port: Number(port) || 443 };
-  // -servername takes a DNS name: an IP address is sent without SNI.
-  const sni = /^[\d.]+$/.test(shown.host) || shown.host.includes(":") ? "" : ` -servername ${shown.host}`;
-  const sClientCommand = `openssl s_client -connect ${connectTarget(shown)}${sni} -showcerts ${nullInput()}`;
-  const portFromHost = !!endpoint && endpoint.port !== (Number(port) || 443);
-  const inspect = async (h: string, p: number) => {
-    if (!h) return;
-    setBusy(true);
-    setError(null);
-    setResult(null);
-    try {
-      setResult(await api.examineTls(h, p));
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const run = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    void inspect(host.trim(), Number(port));
-  };
-  // Handed over from a connection test: inspect it straight away, once.
-  useEffect(() => {
-    if (!seed) return;
-    onSeedUsed?.();
-    void inspect(seed.host, seed.port);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  return (
-    <div className="space-y-5">
-      <form onSubmit={run} className="flex flex-wrap items-end gap-3">
-        <TextInput label="Host" value={host} onChange={(e) => setHost(e.target.value)} placeholder="example.com or https://example.com:8443" className="min-w-[320px]" autoFocus data-testid="tls-host" />
-        <TextInput label="Port" type="number" min={1} max={65535} value={port} onChange={(e) => setPort(Number(e.target.value))} className="!w-24" data-testid="tls-port" />
-        <Button variant="primary" type="submit" disabled={busy || !host.trim()} data-testid="tls-run">
-          {busy && <Spinner />} {busy ? "Connecting…" : "Inspect"}
-        </Button>
-      </form>
-      {host.trim() && !endpoint && <p className="text-[12px] text-danger -mt-3">Enter a host name, an IP address, or a URL such as https://example.com:8443.</p>}
-      {portFromHost && endpoint && <p className="text-[12px] text-faint -mt-3">Connecting to port {endpoint.port}, taken from the address.</p>}
-      <TerminalHint command={sClientCommand} label="Run with OpenSSL" />
-      {error && <Alert tone="danger" title="Connection failed">{error}</Alert>}
-      {result && (
-        <div className="space-y-4" data-testid="tls-result">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-[13px]">
-            {[
-              ["Endpoint", `${result.host}:${result.port}`],
-              ["Address", result.address],
-              ["Protocol", result.protocol],
-              ["Cipher suite", result.cipher_suite],
-              ["ALPN", result.alpn ?? "—"],
-              ["Handshake", `${result.handshake_ms} ms`],
-              ["Chain length", String(result.certificates.length)],
-              ["Inspected", result.inspected_at],
-            ].map(([k, v]) => (
-              <div key={k} className="rounded-control border border-line bg-surface-2 px-3 py-2">
-                <div className="text-[11.5px] text-faint">{k}</div>
-                <div className="font-medium text-ink break-words">{v}</div>
-              </div>
-            ))}
-          </div>
-          <TrustBanner trusted={result.trusted} error={result.verification_error} />
-          <ChainView
-            certs={result.certificates}
-            actions={(c, i) => (
-              <>
-                <Button size="sm" icon={Save} onClick={() => saveText(`${safeFileStem(cnOf(c.subject))}.pem`, c.pem, "Certificate")}>
-                  Save
-                </Button>
-                <Button size="sm" icon={FileBadge} onClick={() => void keep([c], `${result.host}:${result.port}`)} data-testid={`tls-keep-${i}`}>
-                  Add to Certificates
-                </Button>
-                {target && (
-                  <Button size="sm" icon={Plus} onClick={() => importCert(c)}>
-                    Add to {target.name}
-                  </Button>
-                )}
-              </>
-            )}
-          />
-          {result.certificates.length > 1 && (
-            <Button icon={Save} onClick={() => saveText(`${safeFileStem(result.host)}-chain.pem`, result.certificates.map((c) => c.pem).join(""), "Certificate chain")}>
-              Save full chain
-            </Button>
-          )}
-        </div>
-      )}
-    </div>
-  );
-};
+let requestedModeNonce = 0;
 
 // ============================================================================== connection
 
@@ -389,7 +282,7 @@ const DecodePanel: React.FC = () => {
                   <tbody>
                     {[
                       ["Subject", result.csr.subject],
-                      ["Public key", `${result.csr.public_key_algorithm} ${result.csr.key_size}-bit${result.csr.curve ? ` (${result.csr.curve})` : ""}`],
+                      ["Public key", `${result.csr.public_key_algorithm} ${keySizeLabel(result.csr.public_key_algorithm, result.csr.key_size)}${result.csr.curve ? ` (${result.csr.curve})` : ""}`],
                       ["Signature", `${result.csr.signature_algorithm} — ${result.csr.signature_valid ? "valid" : "INVALID"}`],
                       ["Requested SANs", result.csr.sans.join(", ") || "—"],
                       ["Public key SHA-256", result.csr.public_key_sha256],
@@ -430,7 +323,7 @@ const DecodePanel: React.FC = () => {
                     {[
                       ["Type", `${result.key.kind} key${result.key.encrypted ? " (encrypted)" : ""}`],
                       ["Algorithm", result.key.algorithm],
-                      ["Size", result.key.key_size ? `${result.key.key_size} bits` : "—"],
+                      ["Size", keySizeLabel(result.key.algorithm, result.key.key_size).replace("-bit", " bits") || "—"],
                       ["Curve", result.key.curve ?? "—"],
                       ["Format", result.key.format],
                       ["Public key SHA-256", result.key.public_key_sha256 ?? "—"],
@@ -445,6 +338,7 @@ const DecodePanel: React.FC = () => {
                 {result.key.public_key_pem && <CodeBlock label="Public key" value={result.key.public_key_pem} maxHeight={160} />}
               </div>
             )}
+            {result.ssh_certificate && <SshCertificateView cert={result.ssh_certificate} />}
             {result.jwt && (
               <div className="space-y-3">
                 <div className="text-[13px] text-muted">
@@ -454,7 +348,7 @@ const DecodePanel: React.FC = () => {
                   <CodeBlock label="Header" value={result.jwt.header_json} maxHeight={200} />
                   <CodeBlock label="Payload" value={result.jwt.payload_json} maxHeight={200} />
                 </div>
-                <p className="text-[12px] text-faint">Verify the signature in CA & Signing → JWT with the issuer's key.</p>
+                <p className="text-[12px] text-faint">Verify the signature, or edit and re-sign the token, in Toolbox → JWT encoder and decoder.</p>
               </div>
             )}
             <div className="text-[11.5px] text-faint font-mono break-all">SHA-256 of input: {result.sha256}</div>
@@ -583,9 +477,17 @@ const ComparePanel: React.FC = () => {
 };
 
 export const ExamineView: React.FC = () => {
-  const { examineRequest } = useStore();
-  const [mode, setMode] = useState<Mode>(() => (examineRequest && examineRequest.nonce !== modeHandledNonce ? "decode" : "tls"));
+  const { examineRequest, examineModeRequest } = useStore();
+  const [mode, setMode] = useState<ExamineMode>(() => {
+    if (examineRequest && examineRequest.nonce !== modeHandledNonce) return "decode";
+    return examineModeRequest && examineModeRequest.nonce !== requestedModeNonce ? examineModeRequest.mode : "tls";
+  });
   const [tlsSeed, setTlsSeed] = useState<TlsSeed | null>(null);
+  useEffect(() => {
+    if (!examineModeRequest || examineModeRequest.nonce === requestedModeNonce) return;
+    requestedModeNonce = examineModeRequest.nonce;
+    setMode(examineModeRequest.mode);
+  }, [examineModeRequest]);
   useEffect(() => {
     if (!examineRequest || examineRequest.nonce === modeHandledNonce) return;
     modeHandledNonce = examineRequest.nonce;
@@ -593,15 +495,18 @@ export const ExamineView: React.FC = () => {
   }, [examineRequest]);
   return (
     <Page>
-      <PageHeader icon={SearchCode} title="Examine" description="Inspect a live TLS server, test whether a server port can be reached from this machine, decode any certificate, key, CSR, CRL, PKCS#7 or JWT, or compare two certificates." />
-      <div className="mb-4">
+      <PageHeader icon={SearchCode} title="Examine" description="Inspect and scan TLS servers, check expiry across a list, test a port, search certificate logs, decode any certificate, key, CSR, CRL, PKCS#7 or JWT, or compare two certificates." />
+      <div className="mb-4 overflow-x-auto">
         <Segmented
           label="Examine mode"
           value={mode}
           onChange={setMode}
           options={[
             { value: "tls", label: <><Globe className="w-3.5 h-3.5" /> TLS server</> },
+            { value: "endpoints", label: <><CalendarClock className="w-3.5 h-3.5" /> Endpoints</> },
+            { value: "scan", label: <><Radar className="w-3.5 h-3.5" /> TLS scan</> },
             { value: "connection", label: <><Network className="w-3.5 h-3.5" /> Connection</> },
+            { value: "ct", label: <><ScrollText className="w-3.5 h-3.5" /> CT search</> },
             { value: "decode", label: <><FileSearch className="w-3.5 h-3.5" /> Decode</> },
             { value: "compare", label: <><GitCompare className="w-3.5 h-3.5" /> Compare</> },
           ]}
@@ -609,6 +514,8 @@ export const ExamineView: React.FC = () => {
       </div>
       <Card className="p-6">
         {mode === "tls" && <TlsPanel seed={tlsSeed} onSeedUsed={() => setTlsSeed(null)} />}
+        {mode === "endpoints" && <EndpointsPanel onInspect={(seed) => { setTlsSeed(seed); setMode("tls"); }} />}
+        {mode === "scan" && <ScanPanel />}
         {mode === "connection" && (
           <ConnectionPanel
             onInspectTls={(seed) => {
@@ -617,6 +524,7 @@ export const ExamineView: React.FC = () => {
             }}
           />
         )}
+        {mode === "ct" && <CtPanel />}
         {mode === "decode" && <DecodePanel />}
         {mode === "compare" && <ComparePanel />}
       </Card>

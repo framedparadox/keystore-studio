@@ -1,16 +1,18 @@
 import React, { useLayoutEffect, useMemo, useState } from "react";
+import { RsaSignatureSelect } from "./SignerSelect";
 import clsx from "clsx";
 import { Download, Eye, FileSignature, ShieldCheck, FolderOpen, Layers, Plus, Reply, Save, Tag, Trash2, Edit3, X, AlertTriangle, Unlock } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { CertificateInfo, KeystoreEntry, OpenKeystore } from "../types/crypto";
 import { api, errorMessage } from "../lib/api";
 import { FILTERS, pickFile, pickSavePath, safeFileStem } from "../lib/files";
-import { EXPORT_TARGETS, type ExportTarget, aliasTaken, canonicalAlias, cnOf, ENTRY_TYPE_LABEL, splitList } from "../lib/keystore";
+import { EXPORT_TARGETS, type ExportTarget, aliasTaken, canonicalAlias, cnOf, ENTRY_TYPE_LABEL, splitList, PASSWORD_ALGORITHM, hexToAscii, keySizeLabel } from "../lib/keystore";
 import { findingsFor } from "../lib/metrics";
 import { useStore, uid } from "../state/store";
 import { Alert, Badge, Button, Checkbox, CodeBlock, Modal, OptionList, PasswordInput, Segmented, Select, Spinner, TextArea, TextInput, useConfirm, useToast } from "./ui";
 import { CertificateDetails, ChainTree, ChainView, ExtensionsList, VerifyCertificate } from "./CertificateView";
 import { useIssuers } from "./CertificateDialogs";
+import { useChainLinks } from "../lib/issuers";
 import { HealthBadge } from "./entry";
 
 /** Toast with a "Show in folder" action for a file we just wrote. */
@@ -266,6 +268,7 @@ export const CsrDialog: React.FC<{ entry: KeystoreEntry | null; onClose: () => v
   const [subject, setSubject] = useState("");
   const [sans, setSans] = useState("");
   const [hash, setHash] = useState("SHA256");
+  const [challenge, setChallenge] = useState("");
   const [busy, setBusy] = useState(false);
   const [pemOut, setPemOut] = useState<string | null>(null);
   const [savedTo, setSavedTo] = useState<string | null>(null);
@@ -273,6 +276,7 @@ export const CsrDialog: React.FC<{ entry: KeystoreEntry | null; onClose: () => v
     if (!entry) return;
     setSubject(entry.subject);
     setSans((entry.certificate_chain[0]?.sans ?? []).join(", "));
+    setChallenge("");
     setPemOut(null);
     setSavedTo(null);
   }, [entry?.id]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -287,7 +291,10 @@ export const CsrDialog: React.FC<{ entry: KeystoreEntry | null; onClose: () => v
   const generate = async () => {
     setBusy(true);
     try {
-      const res = await api.generateCsr(entry, { subject_dn: subject, sans: splitList(sans), signature_hash: entry.algorithm === "RSA" ? hash : null });
+      // Untouched names are copied from the certificate byte for byte, including kinds that
+      // cannot be typed here (otherName, directory names).
+      const unchanged = sans === (entry.certificate_chain[0]?.sans ?? []).join(", ");
+      const res = await api.generateCsr(entry, { subject_dn: subject, sans: unchanged ? null : splitList(sans), signature_hash: entry.algorithm === "RSA" ? hash : null, challenge_password: challenge || null });
       setPemOut(res.csr_pem);
     } catch (err) {
       toast.error(errorMessage(err));
@@ -324,12 +331,9 @@ export const CsrDialog: React.FC<{ entry: KeystoreEntry | null; onClose: () => v
         <TextInput label="Subject (RFC 4514)" value={subject} onChange={(e) => edit(setSubject)(e.target.value)} hint="Defaults to the current certificate's subject." className="font-mono !text-[12px]" />
         <TextInput label="Subject alternative names" value={sans} onChange={(e) => edit(setSans)(e.target.value)} hint="Comma-separated: DNS:host, IP:10.0.0.1, email:ops@example.com" />
         {entry.algorithm === "RSA" && (
-          <Select label="Signature hash" value={hash} onChange={(e) => edit(setHash)(e.target.value)}>
-            <option value="SHA256">SHA-256</option>
-            <option value="SHA384">SHA-384</option>
-            <option value="SHA512">SHA-512</option>
-          </Select>
+          <RsaSignatureSelect value={hash} onChange={edit(setHash)} testId="csr-signature" />
         )}
+        <TextInput label="Challenge password (optional)" value={challenge} onChange={(e) => edit(setChallenge)(e.target.value)} hint="Only if your CA asks for one. It is stored in the request in clear text." autoComplete="off" data-testid="csr-challenge" />
         {savedTo && <SavedNote title="CSR saved" path={savedTo} />}
         {pemOut && <CodeBlock label="PKCS#10 request" value={pemOut} testId="csr-output" />}
       </div>
@@ -616,8 +620,10 @@ export const EntryInspector: React.FC<{
   const leaf = entry?.certificate_chain[0];
   // The entry's own chain, completed from anything open when it stops short of a root.
   const found = useIssuers(entry && entry.certificate_chain.length > 0 ? entry.certificate_chain[entry.certificate_chain.length - 1] : undefined);
+  // The stored chain is shown as it is; whether each certificate signed the one below is checked.
+  const issuers = [...(entry?.certificate_chain.slice(1) ?? []), ...found];
+  const link = useChainLinks(leaf, issuers);
   if (!entry) return null;
-  const issuers = [...entry.certificate_chain.slice(1), ...found];
   const findings = findingsFor(entry, { format: keystore.format, siblings: keystore.entries });
   // Session lock included: key material is shown only once the key password was entered.
   const keyLocked = isKeyLocked(entry);
@@ -654,7 +660,7 @@ export const EntryInspector: React.FC<{
           {entry.alias} <HealthBadge entry={entry} />
         </span>
       }
-      description={`${ENTRY_TYPE_LABEL[entry.entry_type]} · ${entry.algorithm}${entry.key_size ? ` ${entry.key_size}-bit` : ""} · ${keystore.name}`}
+      description={`${ENTRY_TYPE_LABEL[entry.entry_type]} · ${entry.algorithm === PASSWORD_ALGORITHM ? "Stored password" : `${entry.algorithm}${entry.key_size ? ` ${keySizeLabel(entry.algorithm, entry.key_size)}` : ""}`} · ${keystore.name}`}
       footer={
         <>
           <Button variant="danger" icon={Trash2} className="mr-auto" onClick={() => onAction("delete", entry)}>
@@ -717,8 +723,9 @@ export const EntryInspector: React.FC<{
               <table className="w-full border border-line rounded-card overflow-hidden border-separate border-spacing-0 text-[13px]">
                 <tbody>
                   {[
-                    ["Algorithm", entry.algorithm],
-                    ["Key size", `${entry.key_size} bits`],
+                    ...(entry.algorithm === PASSWORD_ALGORITHM
+                      ? [["Type", "Password (keytool -importpass)"]]
+                      : [["Algorithm", entry.algorithm], ["Key size", keySizeLabel(entry.algorithm, entry.key_size).replace("-bit", " bits")]]),
                     ["Created", entry.creation_date],
                     ["SHA-256 of key", entry.sha256_fingerprint],
                   ].map(([k, v]) => (
@@ -735,7 +742,7 @@ export const EntryInspector: React.FC<{
         {tab === "chain" && leaf && (
           <div className="space-y-3">
             <div className="rounded-card border border-line px-4 py-3">
-              <ChainTree chain={[leaf, ...issuers]} complete={(issuers[issuers.length - 1] ?? leaf).self_signed} />
+              <ChainTree chain={[leaf, ...issuers]} complete={(issuers[issuers.length - 1] ?? leaf).self_signed} broken={link === "broken"} />
             </div>
             {found.length > 0 && <p className="text-[12px] text-faint">{found.length} issuer{found.length === 1 ? " was" : "s were"} found among other open certificates; the entry itself holds {entry.chain_length}.</p>}
             <ChainView certs={entry.certificate_chain} defaultOpen={-1} />
@@ -750,12 +757,15 @@ export const EntryInspector: React.FC<{
               {entry.locked ? "This key uses a separate key password." : "Enter its key password to see the key material."}
             </Alert>
           ) : revealed ? (
-            <CodeBlock
-              label={entry.entry_type === "SecretKey" ? "Raw key (hex)" : "PKCS#8 private key (PEM)"}
-              value={(entry.entry_type === "SecretKey" ? entry.secret_key_hex : entry.private_key_pem) ?? ""}
-              wrap={entry.entry_type === "SecretKey"}
-              testId="private-key-pem"
-            />
+            <div className="space-y-3">
+              {entry.algorithm === PASSWORD_ALGORITHM && <CodeBlock label="Stored password" value={hexToAscii(entry.secret_key_hex ?? "")} wrap testId="stored-password" />}
+              <CodeBlock
+                label={entry.entry_type === "SecretKey" ? "Raw key (hex)" : "PKCS#8 private key (PEM)"}
+                value={(entry.entry_type === "SecretKey" ? entry.secret_key_hex : entry.private_key_pem) ?? ""}
+                wrap={entry.entry_type === "SecretKey"}
+                testId="private-key-pem"
+              />
+            </div>
           ) : (
             <div className="rounded-card border border-dashed border-line-strong p-8 text-center">
               <p className="text-[13px] text-muted mb-3">Key material is hidden.</p>

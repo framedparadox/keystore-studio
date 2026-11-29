@@ -3,8 +3,9 @@ import clsx from "clsx";
 import { AlertTriangle, ArrowLeftRight, ChevronDown, ClipboardPaste, Download, FileBadge, FolderArchive, Layers, ShieldCheck, X } from "lucide-react";
 import type { CertificateInfo, OpenCertificate } from "../types/crypto";
 import { api, errorMessage } from "../lib/api";
-import { aliasForCertificate, certificateName, issuerChain } from "../lib/certificates";
-import { CERTIFICATE_ROLE_LABEL, certificateRole, cnOf } from "../lib/keystore";
+import { aliasForCertificate, certificateName } from "../lib/certificates";
+import { useChainLinks, useIssuerPath } from "../lib/issuers";
+import { claimsSelfSigned, CERTIFICATE_ROLE_LABEL, certificateRole, cnOf, keySizeLabel } from "../lib/keystore";
 import { findingsFor } from "../lib/metrics";
 import { useStore } from "../state/store";
 import { Alert, Button, CodeBlock, Menu, Modal, PathText, Segmented, TextArea, useToast } from "./ui";
@@ -85,10 +86,9 @@ export function useCertificatePool(): CertificateInfo[] {
   );
 }
 
-/** The issuers of a certificate among everything open, nearest first. */
+/** The issuers of a certificate among everything open, nearest first, verified by signature. */
 export function useIssuers(cert: CertificateInfo | undefined): CertificateInfo[] {
-  const pool = useCertificatePool();
-  return useMemo(() => (cert ? issuerChain(cert, pool) : []), [cert, pool]);
+  return useIssuerPath(cert, useCertificatePool());
 }
 
 /** Verify a certificate in a dialog of its own, from a row's menu. */
@@ -149,7 +149,7 @@ export const CertificateInspector: React.FC<{
           <span className="truncate">{entry.alias}</span> <HealthBadge entry={entry} />
         </span>
       }
-      description={`${CERTIFICATE_ROLE_LABEL[certificateRole(leaf)]} · ${entry.algorithm}${entry.key_size ? ` ${entry.key_size}-bit` : ""} · issued by ${leaf?.self_signed ? "itself" : cnOf(entry.issuer)}`}
+      description={`${CERTIFICATE_ROLE_LABEL[certificateRole(leaf)]} · ${entry.algorithm}${entry.key_size ? ` ${keySizeLabel(entry.algorithm, entry.key_size)}` : ""} · ${claimsSelfSigned(leaf) ? "self-signed" : `issued by ${cnOf(entry.issuer)}`}`}
       footer={
         <>
           {onRemove && (
@@ -214,7 +214,7 @@ export const CertificateInspector: React.FC<{
             <div className="rounded-card border border-line px-4 py-3">
               <ChainTree chain={[leaf, ...issuers]} complete={(issuers[issuers.length - 1] ?? leaf).self_signed} />
             </div>
-            <p className="text-[12px] text-faint">Issuers are found among every certificate that is open, on this page and in keystores, by name and key identifier.</p>
+            <p className="text-[12px] text-faint">Issuers are found among every certificate that is open, on this page and in keystores, and checked by signature.</p>
           </div>
         )}
         {tab === "extensions" && leaf && <ExtensionsList cert={leaf} />}

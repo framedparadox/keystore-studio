@@ -2,8 +2,10 @@
 //! importing keys and certificates, CRLs and key rotation.
 
 use crate::entry;
-use crate::keys::{self, PrivateKey, parse_hash_name};
+use crate::issueext;
+use crate::keys::{self, PrivateKey};
 use crate::model::*;
+use crate::oids;
 use crate::pkcs12;
 use crate::util::*;
 use crate::x509::{self, CertTemplate, San, Signer};
@@ -35,6 +37,8 @@ fn parse_sans(list: &[String]) -> Res<Vec<San>> {
 fn default_key_usage(is_ca: bool, algorithm: &str) -> Vec<String> {
     if is_ca {
         vec!["digitalSignature".into(), "keyCertSign".into(), "cRLSign".into()]
+    } else if algorithm == "X25519" {
+        vec!["keyAgreement".into()]
     } else if algorithm == "RSA" {
         vec!["digitalSignature".into(), "keyEncipherment".into()]
     } else {
@@ -176,22 +180,29 @@ pub fn issue_key_pair(input: &GenerateKeyPairInput, issuer: Option<&KeystoreEntr
     let key = PrivateKey::generate(&input.algorithm, input.key_size, input.curve.as_deref())?;
     let spki = key.public_key_der()?;
     let ku = if input.key_usage.is_empty() { default_key_usage(input.is_ca, &key.algorithm()) } else { input.key_usage.clone() };
-    let eku = if input.extended_key_usage.is_empty() { default_extended_key_usage(input.is_ca) } else { input.extended_key_usage.clone() };
+    if key.algorithm() == "X25519" && (input.is_ca || ku.iter().any(|u| u != "keyAgreement")) {
+        return Err("an X25519 key can only agree keys: it cannot be a CA, and its only key usage is keyAgreement".into());
+    }
+    let eku = if input.extended_key_usage.is_empty() && key.algorithm() != "X25519" { default_extended_key_usage(input.is_ca) } else { input.extended_key_usage.clone() };
     let mut extensions = vec![x509::ext_basic_constraints(input.is_ca, input.path_len)];
     extensions.extend(x509::ext_key_usage(&ku)?);
     extensions.extend(x509::ext_extended_key_usage(&eku)?);
     extensions.extend(x509::ext_subject_alt_name(&sans));
     push_distribution(&mut extensions, &input.crl_distribution_points, &input.ocsp_urls, &input.ca_issuer_urls);
+    issueext::apply(&mut extensions, &input.extra, input.is_ca)?;
     let template = CertTemplate { serial: random_serial(), subject_der: subject, not_before: span.not_before, not_after: span.not_after, spki_der: spki, extensions };
-    let rsa_hash = parse_hash_name(input.signature_hash.as_deref());
+    let choice = input.signature_hash.as_deref();
     let (cert, mut chain) = match &issuer {
         Some(i) => {
-            let sig_alg = i.key.default_sig_alg(rsa_hash)?;
+            let sig_alg = i.key.sig_alg_for(choice)?;
             let cert = x509::build_certificate(template, &Signer { key: &i.key, cert_der: Some(&i.chain[0]), sig_alg })?;
             (cert, i.chain.clone())
         }
         None => {
-            let sig_alg = key.default_sig_alg(rsa_hash)?;
+            if !key.is_usable() {
+                return Err(format!("{} keys cannot sign, so the certificate cannot be self-signed: choose a CA under Signed by", key.algorithm()));
+            }
+            let sig_alg = key.sig_alg_for(choice)?;
             (x509::build_certificate(template, &Signer { key: &key, cert_der: None, sig_alg })?, vec![])
         }
     };
@@ -218,6 +229,12 @@ pub fn generate_secret_key(input: &GenerateSecretKeyInput) -> Res<KeystoreEntry>
     };
     let bits = key.len() * 8;
     match algorithm.as_str() {
+        // Java builds its PBE key from printable ASCII and refuses anything else.
+        crate::pkcs12::PASSWORD_ALGORITHM => {
+            if input.custom_hex.as_deref().unwrap_or("").trim().is_empty() || !key.iter().all(|b| (0x20..0x7F).contains(b)) {
+                return Err("a stored password is one or more printable ASCII characters, which is what keytool accepts".into());
+            }
+        }
         "AES" if ![128, 192, 256].contains(&bits) => return Err(format!("AES keys must be 128, 192 or 256 bits (got {bits})")),
         "DESede" if bits != 192 && bits != 128 => return Err(format!("DESede keys must be 128 or 192 bits (got {bits})")),
         a if a.starts_with("Hmac") && bits < 128 => return Err("HMAC keys should be at least 128 bits".into()),
@@ -227,10 +244,6 @@ pub fn generate_secret_key(input: &GenerateSecretKeyInput) -> Res<KeystoreEntry>
     let mut e = entry::secret_key_entry(&alias, &algorithm, &key, None);
     e.labels = input.labels.clone();
     Ok(e)
-}
-
-fn sans_from_strings(list: &[String]) -> Res<Vec<San>> {
-    parse_sans(&list.iter().map(|s| s.trim_start_matches("DirName:").to_string()).filter(|s| !s.starts_with("othername:") && !s.starts_with("RID:")).collect::<Vec<_>>())
 }
 
 pub fn generate_csr(e: &KeystoreEntry, options: &CsrOptions) -> Res<CsrResult> {
@@ -246,19 +259,19 @@ pub fn generate_csr(e: &KeystoreEntry, options: &CsrOptions) -> Res<CsrResult> {
         Some(dn) => x509::encode_dn(&x509::parse_dn(dn)?),
         None => x509::cert_summary(chain.first().ok_or("entry has no certificate")?)?.subject_raw,
     };
-    let sans = match &options.sans {
-        Some(list) => parse_sans(list)?,
-        None => sans_from_strings(&e.certificate_chain.first().map(|c| c.sans.clone()).unwrap_or_default())?,
-    };
     let leaf = e.certificate_chain.first();
     let ku: Vec<String> = leaf.iter().flat_map(|c| c.key_usage.iter().filter_map(|n| x509::key_usage_id(n).map(str::to_string))).collect();
     let eku: Vec<String> = leaf.iter().flat_map(|c| c.extended_key_usage.iter().filter_map(|n| x509::eku_id(n))).collect();
     let mut exts = Vec::new();
     exts.extend(x509::ext_key_usage(&ku)?);
     exts.extend(x509::ext_extended_key_usage(&eku)?);
-    exts.extend(x509::ext_subject_alt_name(&sans));
-    let sig_alg = key.default_sig_alg(parse_hash_name(options.signature_hash.as_deref()))?;
-    let der = x509::build_csr(&subject, &key, sig_alg, &exts)?;
+    match &options.sans {
+        Some(list) => exts.extend(x509::ext_subject_alt_name(&parse_sans(list)?)),
+        // The certificate's own names, byte for byte, so otherName and directory names survive.
+        None => exts.extend(x509::copyable_extensions(&chain[0])?.into_iter().filter(|x| x.oid == oids::EXT_SUBJECT_ALT_NAME)),
+    }
+    let sig_alg = key.sig_alg_for(options.signature_hash.as_deref())?;
+    let der = x509::build_csr_with_challenge(&subject, &key, sig_alg, &exts, options.challenge_password.as_deref())?;
     Ok(CsrResult {
         alias: e.alias.clone(),
         subject: x509::name_der_to_string(&subject),
@@ -272,14 +285,26 @@ pub fn sign_csr(input: &SignCsrInput, ca: &KeystoreEntry) -> Res<SignedCertifica
     let der = x509::csr_der_from_bytes(input.csr_pem.as_bytes())?;
     let parts = x509::csr_parts(&der)?;
     let issuer = issuer_from(ca)?;
+    if let Some(old) = input.renew_from_pem.as_deref().filter(|p| !p.trim().is_empty()) {
+        return renew(input, &parts, &issuer, old);
+    }
     enforce_path_length(&issuer.chain, input.is_ca, input.path_len)?;
     let subject = match input.subject_override.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(dn) => x509::encode_dn(&x509::parse_dn(dn)?),
         None => parts.subject_der.clone(),
     };
     let mut san_list: Vec<String> = if input.copy_requested_sans.unwrap_or(true) { parts.sans.clone() } else { vec![] };
+    // A name that cannot be written is refused rather than left out without a word. otherName
+    // values such as a Windows logon name also grant more than a CA can see from this request.
+    let unsupported: Vec<&str> = san_list.iter().map(String::as_str).filter(|s| !["DNS:", "email:", "URI:", "IP:"].iter().any(|p| s.starts_with(p))).collect();
+    if !unsupported.is_empty() {
+        return Err(format!(
+            "the request asks for names Keystore Studio does not copy ({}). Turn off copying the requested names and list the DNS, IP, email or URI names to issue.",
+            unsupported.join(", ")
+        ));
+    }
     san_list.extend(input.sans.iter().cloned());
-    let sans = sans_from_strings(&san_list)?;
+    let sans = parse_sans(&san_list)?;
     let span = validity_span(input.validity_days, &input.not_before, &input.not_after, Some(&issuer))?;
     let algorithm = keys::public_key_info(&parts.spki)?.algorithm;
     let (ku, eku) = resolve_usages(input, &parts, &algorithm);
@@ -288,16 +313,100 @@ pub fn sign_csr(input: &SignCsrInput, ca: &KeystoreEntry) -> Res<SignedCertifica
     extensions.extend(x509::ext_extended_key_usage(&eku)?);
     extensions.extend(x509::ext_subject_alt_name(&sans));
     push_distribution(&mut extensions, &input.crl_distribution_points, &input.ocsp_urls, &input.ca_issuer_urls);
-    let sig_alg = issuer.key.default_sig_alg(None)?;
-    let cert = x509::build_certificate(
-        CertTemplate { serial: random_serial(), subject_der: subject, not_before: span.not_before, not_after: span.not_after, spki_der: parts.spki, extensions },
-        &Signer { key: &issuer.key, cert_der: Some(&issuer.chain[0]), sig_alg },
-    )?;
+    issueext::apply(&mut extensions, &input.extra, input.is_ca)?;
+    let not_copied = parts
+        .other_extensions
+        .iter()
+        // A request for the basic constraints being issued is satisfied.
+        .filter(|x| !(x.name == "Basic Constraints" && x.value.starts_with("CA:TRUE") == input.is_ca))
+        // Nor is one this issuance sets from its own inputs left out.
+        .filter(|x| !extensions.iter().any(|e| oids::oid_str(&e.oid) == x.oid))
+        .map(|x| format!("{} ({}{}): {}", x.name, x.oid, if x.critical { ", critical" } else { "" }, x.value))
+        .collect();
+    let template = CertTemplate { serial: random_serial(), subject_der: subject, not_before: span.not_before, not_after: span.not_after, spki_der: parts.spki, extensions };
+    signed_result(template, &issuer, input.signature_hash.as_deref(), span.note, not_copied)
+}
+
+/// Signs an existing certificate's subject and key with `ca`: a cross certificate for a CA, or a
+/// re-issue of any certificate under another issuer. No proof of possession is involved, because
+/// the certificate being replaced is the evidence that the key and name belong together.
+pub fn cross_sign(input: &CrossSignInput, ca: &KeystoreEntry) -> Res<SignedCertificateResult> {
+    let old = x509::certificates_from_bytes(input.certificate_pem.as_bytes())?.into_iter().next().ok_or("no certificate found")?;
+    let issuer = issuer_from(ca)?;
+    let info = x509::parse_certificate(&old)?;
+    let summary = x509::cert_summary(&old)?;
+    let path_len = if info.is_ca { input.path_len.or(info.path_len) } else { None };
+    enforce_path_length(&issuer.chain, info.is_ca, path_len)?;
+    let span = match input.validity_days {
+        Some(days) => validity(days, Some(&issuer))?,
+        // The old dates, ending no later than the new CA does.
+        None => {
+            let not_after = info.not_after.min(issuer.not_after);
+            let note = (not_after < info.not_after).then(|| format!("The CA certificate expires before the old certificate did, so this certificate expires on {}.", fmt_date(not_after)));
+            Validity { not_before: info.not_before, not_after, note }
+        }
+    };
+    if span.not_after <= now_ts() {
+        return Err("the certificate has expired: give it a new validity period".into());
+    }
+    let mut extensions = x509::copyable_extensions(&old)?;
+    // These point at the old issuer.
+    extensions.retain(|x| x.oid != oids::EXT_CRL_DISTRIBUTION_POINTS && x.oid != oids::EXT_AUTHORITY_INFO_ACCESS);
+    if info.is_ca && input.path_len.is_some() {
+        extensions.retain(|x| x.oid != oids::EXT_BASIC_CONSTRAINTS);
+        extensions.insert(0, x509::ext_basic_constraints(true, path_len));
+    }
+    push_distribution(&mut extensions, &input.crl_distribution_points, &input.ocsp_urls, &input.ca_issuer_urls);
+    let sig_alg = issuer.key.sig_alg_for(input.signature_hash.as_deref())?;
+    let template = CertTemplate { serial: random_serial(), subject_der: summary.subject_raw, not_before: span.not_before, not_after: span.not_after, spki_der: summary.spki, extensions };
+    let cert = x509::build_certificate_keeping_ski(template, &Signer { key: &issuer.key, cert_der: Some(&issuer.chain[0]), sig_alg }, x509::subject_key_id_of(&old))?;
     let mut chain_pem = to_pem("CERTIFICATE", &cert);
     for c in &issuer.chain {
         chain_pem.push_str(&to_pem("CERTIFICATE", c));
     }
-    Ok(SignedCertificateResult { certificate: x509::parse_certificate(&cert)?, chain_pem, validity_note: span.note })
+    Ok(SignedCertificateResult { certificate: x509::parse_certificate(&cert)?, chain_pem, validity_note: span.note, not_copied: vec![] })
+}
+
+/// A new certificate for the same key and subject as `old_pem`, with the old extensions.
+fn renew(input: &SignCsrInput, parts: &x509::CsrParts, issuer: &Issuer, old_pem: &str) -> Res<SignedCertificateResult> {
+    let old = x509::certificates_from_bytes(old_pem.as_bytes())?.remove(0);
+    if x509::cert_summary(&old)?.spki != parts.spki {
+        return Err("the certificate being renewed is for a different key than the request".into());
+    }
+    let info = x509::parse_certificate(&old)?;
+    enforce_path_length(&issuer.chain, info.is_ca, info.path_len)?;
+    let span = validity_span(input.validity_days, &input.not_before, &input.not_after, Some(issuer))?;
+    let mut extensions = x509::copyable_extensions(&old)?;
+    if !extensions.iter().any(|x| x.oid == oids::EXT_BASIC_CONSTRAINTS) {
+        extensions.insert(0, x509::ext_basic_constraints(info.is_ca, info.path_len));
+    }
+    let choice = input.signature_hash.as_deref().filter(|c| !c.trim().is_empty()).or_else(|| strong_rsa_choice(&info.signature_algorithm));
+    let template = CertTemplate { serial: random_serial(), subject_der: parts.subject_der.clone(), not_before: span.not_before, not_after: span.not_after, spki_der: parts.spki.clone(), extensions };
+    signed_result(template, issuer, choice, span.note, vec![])
+}
+
+/// The form choice matching an existing RSA signature, to sign its replacement the same way. SHA-1 and MD5
+/// are not carried forward.
+fn strong_rsa_choice(signature_algorithm: &str) -> Option<&'static str> {
+    match signature_algorithm {
+        "SHA256withRSA" => Some("SHA256"),
+        "SHA384withRSA" => Some("SHA384"),
+        "SHA512withRSA" => Some("SHA512"),
+        "SHA256withRSA/PSS" => Some("SHA256-PSS"),
+        "SHA384withRSA/PSS" => Some("SHA384-PSS"),
+        "SHA512withRSA/PSS" => Some("SHA512-PSS"),
+        _ => None,
+    }
+}
+
+fn signed_result(template: CertTemplate, issuer: &Issuer, choice: Option<&str>, validity_note: Option<String>, not_copied: Vec<String>) -> Res<SignedCertificateResult> {
+    let sig_alg = issuer.key.sig_alg_for(choice)?;
+    let cert = x509::build_certificate(template, &Signer { key: &issuer.key, cert_der: Some(&issuer.chain[0]), sig_alg })?;
+    let mut chain_pem = to_pem("CERTIFICATE", &cert);
+    for c in &issuer.chain {
+        chain_pem.push_str(&to_pem("CERTIFICATE", c));
+    }
+    Ok(SignedCertificateResult { certificate: x509::parse_certificate(&cert)?, chain_pem, validity_note, not_copied })
 }
 
 /// Key usage for a certificate issued from a CSR.
@@ -414,7 +523,7 @@ pub fn import_trusted_certificates(alias: &str, data: &[u8], existing: &[String]
     Ok(out)
 }
 
-pub fn generate_crl(ca: &KeystoreEntry, next_update_days: u32, crl_number: u64, revoked: &[RevokedCertEntry]) -> Res<CrlInfo> {
+pub fn generate_crl(ca: &KeystoreEntry, next_update_days: u32, crl_number: u64, revoked: &[RevokedCertEntry], signature_hash: Option<&str>) -> Res<CrlInfo> {
     if next_update_days == 0 || next_update_days > 3650 {
         return Err("next update must be between 1 and 3650 days".into());
     }
@@ -424,14 +533,16 @@ pub fn generate_crl(ca: &KeystoreEntry, next_update_days: u32, crl_number: u64, 
         return Err(format!("'{}' does not allow CRL signing (cRLSign key usage)", ca.alias));
     }
     let now = now_ts();
-    let sig_alg = issuer.key.default_sig_alg(None)?;
+    let sig_alg = issuer.key.sig_alg_for(signature_hash)?;
     let der = x509::build_crl(&Signer { key: &issuer.key, cert_der: Some(&issuer.chain[0]), sig_alg }, now, now + next_update_days as i64 * DAY, crl_number, revoked)?;
     let spki = x509::cert_summary(&issuer.chain[0])?.spki;
     x509::parse_crl(&der, Some(&spki))
 }
 
-/// Re-keys an entry: new key of the requested type, same subject, SANs, usages and lifetime.
-/// The certificate is re-issued by `issuer` when given, otherwise self-signed.
+/// Re-keys an entry: new key of the requested type, same subject, lifetime and extensions (name
+/// constraints, policies and unknown ones included). Only the key usage bits an RSA key alone can
+/// have are dropped for other key types. The certificate is re-issued by `issuer` when given,
+/// otherwise self-signed.
 pub fn rotate_key(e: &KeystoreEntry, algorithm: &str, key_size: u32, curve: Option<&str>, issuer: Option<&KeystoreEntry>) -> Res<KeystoreEntry> {
     if e.entry_type != "KeyPair" {
         return Err("only key pairs can be rotated".into());
@@ -454,18 +565,13 @@ pub fn rotate_key(e: &KeystoreEntry, algorithm: &str, key_size: u32, curve: Opti
     if ku.is_empty() {
         ku = default_key_usage(leaf.is_ca, &key.algorithm());
     }
-    let eku: Vec<String> = leaf.extended_key_usage.iter().filter_map(|l| x509::eku_id(l)).collect();
-    let mut extensions = vec![x509::ext_basic_constraints(leaf.is_ca, leaf.path_len)];
+    let mut extensions = x509::copyable_extensions(leaf_der)?;
+    extensions.retain(|x| x.oid != oids::EXT_KEY_USAGE);
     extensions.extend(x509::ext_key_usage(&ku)?);
-    extensions.extend(x509::ext_extended_key_usage(&eku)?);
-    extensions.extend(x509::ext_subject_alt_name(&sans_from_strings(&leaf.sans)?));
-    push_distribution(&mut extensions, &leaf.crl_distribution_points, &leaf.ocsp_urls, &leaf.ca_issuer_urls);
-    let rsa_hash = match leaf.signature_algorithm.as_str() {
-        "SHA384withRSA" => Some(crate::pbe::HashAlg::Sha384),
-        "SHA512withRSA" => Some(crate::pbe::HashAlg::Sha512),
-        "SHA256withRSA" => Some(crate::pbe::HashAlg::Sha256),
-        _ => None,
-    };
+    if !extensions.iter().any(|x| x.oid == oids::EXT_BASIC_CONSTRAINTS) {
+        extensions.insert(0, x509::ext_basic_constraints(leaf.is_ca, leaf.path_len));
+    }
+    let choice = strong_rsa_choice(&leaf.signature_algorithm);
     let template = CertTemplate { serial: random_serial(), subject_der: summary.subject_raw, not_before: span.not_before, not_after: span.not_after, spki_der: key.public_key_der()?, extensions };
     let (cert, mut new_chain) = match &issuer {
         Some(i) => {
@@ -473,7 +579,7 @@ pub fn rotate_key(e: &KeystoreEntry, algorithm: &str, key_size: u32, curve: Opti
             (x509::build_certificate(template, &Signer { key: &i.key, cert_der: Some(&i.chain[0]), sig_alg })?, i.chain.clone())
         }
         None => {
-            let sig_alg = key.default_sig_alg(rsa_hash)?;
+            let sig_alg = key.sig_alg_for(choice)?;
             (x509::build_certificate(template, &Signer { key: &key, cert_der: None, sig_alg })?, vec![])
         }
     };
@@ -523,6 +629,7 @@ mod tests {
             crl_distribution_points: vec![],
             ocsp_urls: vec![],
             ca_issuer_urls: vec![],
+            extra: Default::default(),
         }
     }
 
@@ -538,7 +645,7 @@ mod tests {
 
         // CSR -> sign -> import reply
         let requester = generate_key_pair(&input("api", "Ed25519", false), None).unwrap();
-        let csr = generate_csr(&requester, &CsrOptions { subject_dn: None, sans: None, signature_hash: None }).unwrap();
+        let csr = generate_csr(&requester, &CsrOptions { subject_dn: None, sans: None, signature_hash: None, challenge_password: None }).unwrap();
         let signed = sign_csr(
             &SignCsrInput {
                 csr_pem: csr.csr_pem.clone(),
@@ -556,6 +663,9 @@ mod tests {
                 crl_distribution_points: vec![],
                 ocsp_urls: vec![],
                 ca_issuer_urls: vec![],
+                signature_hash: None,
+                renew_from_pem: None,
+                extra: Default::default(),
             },
             &ca,
         )
@@ -568,7 +678,7 @@ mod tests {
         assert!(import_ca_reply(&leaf, signed.chain_pem.as_bytes()).is_err());
 
         // CRL
-        let crl = generate_crl(&ca, 7, 1, &[RevokedCertEntry { serial_number: leaf.serial_number.clone(), revocation_date: "2026-01-01".into(), reason: "superseded".into() }]).unwrap();
+        let crl = generate_crl(&ca, 7, 1, &[RevokedCertEntry { serial_number: leaf.serial_number.clone(), revocation_date: "2026-01-01".into(), reason: "superseded".into() }], None).unwrap();
         assert_eq!(crl.signature_valid, Some(true));
 
         // Rotation keeps subject and issuer
@@ -694,6 +804,8 @@ mod tests {
         assert!(!blowfish.is_post_quantum);
         let hmac = crate::entry::secret_key_entry("mac", "HmacSHA1", &[1u8; 20], None);
         assert!(hmac.is_weak && hmac.weak_reasons.iter().any(|r| r.contains("deprecated MAC")));
+        let password = crate::entry::secret_key_entry("db", crate::pkcs12::PASSWORD_ALGORITHM, b"s3cret", None);
+        assert!(!password.is_weak && password.subject == "Stored password");
     }
 
     #[test]
@@ -715,7 +827,7 @@ mod tests {
         request.sans.clear();
         let requester = generate_key_pair(&request, None).unwrap();
         let ca = generate_key_pair(&input("ca", "ECDSA", true), None).unwrap();
-        let csr = generate_csr(&requester, &CsrOptions { subject_dn: None, sans: None, signature_hash: None }).unwrap();
+        let csr = generate_csr(&requester, &CsrOptions { subject_dn: None, sans: None, signature_hash: None, challenge_password: None }).unwrap();
         let parsed = crate::x509::parse_csr(crate::x509::csr_der_from_bytes(csr.csr_pem.as_bytes()).unwrap().as_slice()).unwrap();
         assert_eq!(parsed.key_usage, vec!["digitalSignature"]);
         assert_eq!(parsed.extended_key_usage, vec!["codeSigning"]);
@@ -736,6 +848,9 @@ mod tests {
                 crl_distribution_points: vec![],
                 ocsp_urls: vec![],
                 ca_issuer_urls: vec![],
+                signature_hash: None,
+                renew_from_pem: None,
+                extra: Default::default(),
             },
             &ca,
         )

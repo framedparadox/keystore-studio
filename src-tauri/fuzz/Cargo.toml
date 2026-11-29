@@ -59,3 +59,17 @@ path = "fuzz_targets/keys.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "asn1"
+path = "fuzz_targets/asn1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jarverify"
+path = "fuzz_targets/jarverify.rs"
+test = false
+doc = false
+bench = false

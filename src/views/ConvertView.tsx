@@ -7,7 +7,7 @@ import { Pkcs12ProfileSelect } from "../components/KeystoreDialogs";
 import { KEYSTORE_FORMATS } from "../types/crypto";
 import { api, errorMessage } from "../lib/api";
 import { FILTERS, baseName, pickFile, pickFiles, pickSavePath, type FileFilter } from "../lib/files";
-import { issuerChain } from "../lib/certificates";
+import { useIssuerPath } from "../lib/issuers";
 import { useCertificatePool } from "../components/CertificateDialogs";
 import { ChainTree } from "../components/CertificateView";
 import { FORMAT_EXTENSION, FORMAT_INFO, byTypeThenAlias, cnOf, entryTypeName, saveProblems } from "../lib/keystore";
@@ -251,10 +251,12 @@ const ChainBuilder: React.FC<{ input: CertificateInfo[]; added: CertificateInfo[
       toast.error(errorMessage(err));
     }
   };
+  const above = useIssuerPath(leaf, [...input.slice(1), ...added]);
+  const chain = leaf ? [leaf, ...above] : [];
   // Issuers of the top of what is there so far, among everything open.
-  const top = leaf ? [leaf, ...issuerChain(leaf, [...input, ...added])].pop()! : undefined;
-  const suggestions = top && !top.self_signed ? issuerChain(top, pool).filter((c) => !have.has(c.sha256_fingerprint)) : [];
-  const chain = leaf ? [leaf, ...issuerChain(leaf, [...input.slice(1), ...added])] : [];
+  const top = chain[chain.length - 1];
+  const higher = useIssuerPath(top && !top.self_signed ? top : undefined, pool);
+  const suggestions = higher.filter((c) => !have.has(c.sha256_fingerprint));
   const loose = added.filter((c) => !chain.includes(c));
   return (
     <div className="space-y-3" data-testid="convert-chain">
@@ -331,6 +333,8 @@ const CertificatePanel: React.FC = () => {
   useEffect(() => {
     if (converterInput !== null) clearConverterInput();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Certificates added for one input must not be written into the conversion of another.
+  useEffect(() => setAdded([]), [path, text]);
   const source = sourceOf(path, text);
   const detection = useDetection(desktop ? source : null, "");
   const t = CERT_OUTPUTS.find((o) => o.value === target)!;
@@ -462,7 +466,7 @@ const PrivateKeyPanel: React.FC = () => {
     <Layout
       form={
         <>
-          <Step title="Private key" hint="PKCS#8, encrypted PKCS#8, PKCS#1, SEC1, OpenSSH or JWK">
+          <Step title="Private key" hint="PKCS#8, encrypted PKCS#8, PKCS#1, SEC1, OpenSSH, PuTTY .ppk or JWK">
             <div className="space-y-3">
               <FileOrText label="Input" filters={[FILTERS.keys]} path={path} setPath={setPath} text={text} setText={setText} placeholder="-----BEGIN PRIVATE KEY-----" testId="convert-input" />
               <PasswordInput label="Password of the input key (only if it is encrypted)" value={inPw} onChange={setInPw} data-testid="convert-input-password" />
@@ -471,8 +475,8 @@ const PrivateKeyPanel: React.FC = () => {
           </Step>
           <Step title="Output format">
             <OptionList label="Private key output format" value={target} onChange={setTarget} options={targetOptions(KEY_OUTPUTS)} columns={2} />
-            {target === "openssh" && (
-              <TextInput className="mt-3" label="Comment" value={comment} onChange={(e) => setComment(e.target.value)} placeholder="user@host" hint="Stored in the key and shown by ssh-keygen -l." data-testid="convert-comment" />
+            {(target === "openssh" || target.startsWith("ppk")) && (
+              <TextInput className="mt-3" label="Comment" value={comment} onChange={(e) => setComment(e.target.value)} placeholder="user@host" hint={target === "openssh" ? "Stored in the key and shown by ssh-keygen -l." : "Stored in the key and shown by PuTTYgen and Pageant."} data-testid="convert-comment" />
             )}
             {takesPassword && (
               <div className="grid grid-cols-2 gap-3 mt-3">

@@ -68,6 +68,7 @@ const legendGroups = (): { id: string; title: string; items: LegendItem[] }[] =>
     title: "Status",
     items: [
       status(HEALTH_VIEWS.healthy, "Valid, and not close to expiring."),
+      status(HEALTH_VIEWS.revoked, "A revocation check you ran answered revoked. Remembered until the app closes."),
       status(HEALTH_VIEWS.renew, "Expires within the warning period set in Settings."),
       status(HEALTH_VIEWS.critical, "Expires within the critical period set in Settings."),
       status(HEALTH_VIEWS.expired, "The certificate is no longer valid."),

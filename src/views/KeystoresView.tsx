@@ -71,6 +71,7 @@ import {
   useConfirm,
   useToast,
 } from "../components/ui";
+import { ContainerReportView } from "../components/ContainerReportView";
 import { AlgorithmCell, EntryIcon, EntryNameCell, EntryTypeIconCell, ExpiryDateCell, HealthIcon, LockCell, NAME_COLUMN_CLASS, ValidityCell, TYPE_ICON } from "../components/entry";
 import { AssignWorkspaceDialog, CaReplyDialog, CsrDialog, EntryInspector, ExportDialog, LabelsDialog, RenameDialog } from "../components/EntryDialogs";
 import { GenerateKeyPairDialog, GenerateSecretKeyDialog, ImportCertificateDialog, ImportFromKeystoreDialog, ImportKeyPairDialog } from "../components/AddEntryDialogs";
@@ -617,6 +618,7 @@ export const KeystoresView: React.FC = () => {
   const [selected, setSelected] = useState<string[]>([]);
   const [focusEntryId, setFocusEntryId] = useState<string | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
+  const [containerOpen, setContainerOpen] = useState(false);
   const [diff, setDiff] = useState<{ result: DiffResult | null; error: string | null; busy: boolean }>({ result: null, error: null, busy: false });
   const [bulkLabelOpen, setBulkLabelOpen] = useState(false);
   const [clip, setClip] = useState<Clip | null>(clipboardMemory);
@@ -685,7 +687,7 @@ export const KeystoresView: React.FC = () => {
         {navigator}
         <div className="flex-1 min-w-0 overflow-y-auto">
           <div className="max-w-[1320px] mx-auto px-8 py-7">
-            <PageHeader icon={FolderArchive} title="Keystores" leading={showNav} description="Open PKCS#12, JKS and JCEKS keystores, or create a new one." />
+            <PageHeader icon={FolderArchive} title="Keystores" leading={showNav} description="Open PKCS#12, JKS, JCEKS, BKS, UBER and BCFKS keystores, or create a new one." />
             <Card className="py-16">
               <EmptyState
                 icon={FolderArchive}
@@ -884,7 +886,7 @@ export const KeystoresView: React.FC = () => {
   ];
 
   const addMenu: MenuItem[] = [
-    { label: "Generate key pair…", hint: "RSA, ECDSA or Ed25519 with an X.509 certificate", icon: KeyRound, onSelect: () => setDialog({ kind: "keypair" }), testId: "add-keypair" },
+    { label: "Generate key pair…", hint: "A private key with an X.509 certificate", icon: KeyRound, onSelect: () => setDialog({ kind: "keypair" }), testId: "add-keypair" },
     { label: "Generate CA key pair…", hint: "A root or intermediate certificate authority", icon: ShieldCheck, onSelect: () => setDialog({ kind: "ca" }), testId: "add-ca" },
     {
       label: "Generate secret key…",
@@ -896,7 +898,7 @@ export const KeystoresView: React.FC = () => {
     },
     { label: "Import trusted certificates…", hint: "PEM, DER or PKCS#7 bundle", icon: ShieldCheck, onSelect: () => setDialog({ kind: "cert" }), divider: true, testId: "add-cert" },
     { label: "Import key pair…", hint: "Private key file plus certificate chain", icon: FileKey2, onSelect: () => setDialog({ kind: "importkp" }), testId: "add-importkp" },
-    { label: "Import from another keystore…", hint: "Merge entries from a .p12/.jks/.jceks", icon: Import, onSelect: () => setDialog({ kind: "merge" }) },
+    { label: "Import from another keystore…", hint: "Merge entries from a keystore in any supported format", icon: Import, onSelect: () => setDialog({ kind: "merge" }) },
     ...(clip ? [{ label: `Paste ${clip.entries.map((e) => `'${e.alias}'`).join(", ")}`, hint: "From the keystore clipboard", icon: ClipboardPaste, onSelect: paste, divider: true, testId: "add-paste" }] : []),
   ];
 
@@ -921,8 +923,11 @@ export const KeystoresView: React.FC = () => {
         }
       },
     },
-    { label: "Convert format…", hint: "PKCS#12, JKS or JCEKS, on the Convert page", icon: ArrowLeftRight, onSelect: () => openConverter("keystore"), testId: "ks-convert" },
+    { label: "Convert format…", hint: "To any supported format, on the Convert page", icon: ArrowLeftRight, onSelect: () => openConverter("keystore"), testId: "ks-convert" },
     { label: "Export to PEM…", hint: "Certificates and keys in one PEM file", icon: FileOutput, onSelect: () => openConverter("extract"), testId: "ks-extract" },
+    ...(ks.container
+      ? [{ label: "Container details…", hint: "MAC, encryption and iteration counts of the file", icon: ShieldCheck, onSelect: () => setContainerOpen(true), testId: "ks-container" }]
+      : []),
     { label: "Compare…", hint: "Against another open keystore or the file on disk", icon: FileText, onSelect: () => setDiffOpen(true), divider: true, testId: "ks-compare" },
     { label: "Change password…", icon: KeySquare, onSelect: () => setDialog({ kind: "password" }) },
     { label: "Export inventory (CSV)…", icon: FileText, onSelect: exportCsv, testId: "ks-export-csv" },
@@ -1228,6 +1233,11 @@ export const KeystoresView: React.FC = () => {
             setDialog(null);
           }}
         />
+      )}
+      {containerOpen && ks.container && (
+        <Modal open onClose={() => setContainerOpen(false)} title={`Container of ${ks.name}`} description="As the file on disk protects its contents. Unsaved changes are not reflected." icon={ShieldCheck} size="lg" testId="ks-container-dialog">
+          <ContainerReportView report={ks.container} />
+        </Modal>
       )}
       {diffOpen && (
         <DiffDialog
