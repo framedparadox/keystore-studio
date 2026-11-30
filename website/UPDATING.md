@@ -99,8 +99,7 @@ python3 scripts/website.py sync   # copies the used ones, deletes unused ones, s
 
 ### Outside this folder (visitors reach these from the site)
 - [ ] Root `README.md`: download table, signing notes, requirements, release workflow description.
-- [ ] `docs/screenshots/README.md`: the version line at the top (it comes from
-      `e2e/readme-screenshots.mjs`).
+- [ ] `docs/screenshots/README.md`: the version and picture count at the top (edited by hand).
 - [ ] `scripts/installers/linux/io.keystorestudio.desktop.metainfo.xml`: add the `<release>`.
 - [ ] GitHub release notes.
 

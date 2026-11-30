@@ -74,28 +74,39 @@ The design principles:
 
 ## Download and install
 
-Installers are on [GitHub Releases](https://github.com/framedparadox/keystore-studio/releases/latest):
+Installers are on [GitHub Releases](https://github.com/framedparadox/keystore-studio/releases/latest),
+and the [downloads page](https://keystore-studio.app/downloads/) lists every file with its install
+command:
 
-| Platform | Installer | Signing |
+| Platform | Installers | Signing |
 | --- | --- | --- |
-| **Windows** 10 and 11, x64 | `.exe` setup (includes Microsoft WebView2) | Authenticode signature naming Ajay Kontham |
-| **macOS** 11 or later, Apple silicon | `.dmg` | **Not** signed with an Apple Developer ID, **not** notarized |
-| **Linux**, **Intel Macs** | none published | [Build from source](#build-from-source) |
+| **Windows** 10 and 11, x64 and x86 | setup `.exe`, `.msi` | **Not** code-signed |
+| **macOS** 11 or later, Apple silicon and Intel | `.dmg`, `.pkg`, zipped `.app` | Ad hoc only: **not** signed with an Apple Developer ID, **not** notarized |
+| **Linux** x86_64 and ARM64 | `.deb`, `.rpm`, Arch package, AppImage, Flatpak, Snap, `.tar.gz` | Not signed |
 
-- **Windows:** if SmartScreen appears, check that the publisher is Ajay Kontham (**More info**), then
-  choose **Run anyway**.
-- **macOS:** Gatekeeper reports the app as damaged. After copying it to Applications, clear the
-  quarantine flag:
+- **Windows:** compare the file's SHA-256 (`Get-FileHash <file>` in PowerShell) with the one shown on
+  the release page. If **Windows protected your PC** appears, choose **More info**, then **Run
+  anyway**. Setup downloads Microsoft WebView2 if it is missing. The `.msix` files on the release are
+  unsigned, so Windows won't install them as they are.
+- **macOS:** take `aarch64` for Apple silicon or `x64` for Intel. Gatekeeper blocks the app and may
+  report it as damaged. After copying it to Applications, clear the quarantine flag:
 
   ```bash
   xattr -dr com.apple.quarantine "/Applications/Keystore Studio.app"
   ```
 
+  If the `.pkg` is blocked, allow it in **System Settings → Privacy & Security**.
+- **Linux:** for example `sudo apt install ./<file>.deb` or `sudo dnf install ./<file>.rpm`. The
+  Flatpak and Snap versions run in a sandbox, so the built-in terminal does not see the tools
+  installed on your system.
+- **Windows on ARM64:** [build from source](#build-from-source).
+
 ### Uninstall
 
 On Windows, open **Settings → Apps**, find Keystore Studio and choose **Uninstall**. On macOS, move
-the app to the Trash. The [data folder](#what-is-stored-and-where) is left in place so a reinstall
-picks up where you left off. Delete it to remove everything.
+the app to the Trash. On Linux, remove it with the tool that installed it. On Windows and macOS the
+[data folder](#what-is-stored-and-where) is left in place so a reinstall picks up where you left off.
+Delete it to remove everything.
 
 ## A tour of the app
 
@@ -433,7 +444,7 @@ The Toolbox has no number shortcut; use the command palette.
 | | Windows | macOS | Linux |
 | --- | --- | --- | --- |
 | Versions | 10 and 11 | 11 Big Sur or later | Ubuntu 22.04+, Debian 12+, Fedora 38+ or similar |
-| Architecture | x64 (ARM64 from source) | Apple silicon (Intel and universal from source) | x86_64 or ARM64, from source |
+| Architecture | x64, x86 (ARM64 from source) | Apple silicon, Intel (universal from source) | x86_64, ARM64 |
 | Web engine | WebView2 | WKWebView with Safari 16.4 or later | WebKitGTK 4.1, version 2.40 or later |
 | Built-in terminal | `cmd.exe` | `/bin/sh` | `/bin/sh` |
 
@@ -705,8 +716,6 @@ release mode, and produces every format your system supports.
 | Windows | `--bundles nsis` or `msi` | `nsis/Keystore Studio_<version>_x64-setup.exe`, `msi/Keystore Studio_<version>_x64_en-US.msi` |
 | Linux | `--bundles deb`, `rpm` or `appimage` | `deb/Keystore Studio_<version>_amd64.deb`, `rpm/Keystore Studio-<version>-1.x86_64.rpm`, `appimage/Keystore Studio_<version>_amd64.AppImage` |
 
-Prefer an `.msi` for Intune or Group Policy? Build it on your own Windows machine.
-
 ### Platform variants
 
 **Universal macOS build** (Apple silicon and Intel in one `.dmg`, written under
@@ -768,8 +777,8 @@ PNGs to `docs/screenshots/`. Network screens use servers on `127.0.0.1`; the CT 
 recorded reply. It needs OpenSSL 3.5 or newer, a JDK (`keytool`, `jar`, `jarsigner`) and
 `ssh-keygen`, takes about ten minutes, and uses Chrome for Testing beta unless `XKS_CHROME` says
 otherwise. The system stores picture is taken on macOS only. `XKS_SCREENSHOTS=<dir>` writes
-elsewhere. Update [the gallery](docs/screenshots/README.md) when pictures are added or removed, and
-copy those the website uses to `website/assets/img/shots/`.
+elsewhere. Update [the gallery](docs/screenshots/README.md) when pictures are added or removed, then
+run `python3 scripts/website.py sync` to copy those the website uses.
 
 ## Testing
 
@@ -799,10 +808,10 @@ cargo deny --manifest-path src-tauri/Cargo.toml check
 
 ### Continuous integration
 
-[`ci.yml`](.github/workflows/ci.yml) runs one Ubuntu 24.04 job on pushes to `main` and on pull
-requests: frontend tests, the frontend build (with the type check), `cargo fmt --check`, clippy,
-`cargo deny` and `cargo test`. It does **not** run on macOS or Windows, and runs no end-to-end,
-fuzz or installer jobs.
+[`ci.yml`](.github/workflows/ci.yml) runs two Ubuntu 24.04 jobs on pushes to `main` and on pull
+requests: `cargo deny`, and `cargo fmt --check`, the frontend tests and build (with the type check),
+clippy and `cargo test`. It does **not** run on macOS or Windows, and runs no end-to-end, fuzz or
+installer jobs.
 
 ## Architecture
 
@@ -849,15 +858,32 @@ website/                    keystore-studio.app (static site)
 
 ### Release builds
 
-Pushing a `v*` tag, or running [`release-download.yml`](.github/workflows/release-download.yml) by
-hand, builds a Windows NSIS `.exe` and x64 `.msix`, a macOS `.dmg`, and Linux `.AppImage`, `.deb`
-and `.rpm` packages and attaches them to the GitHub release. The workflow does not sign the NSIS,
-macOS or Linux packages. The MSIX is signed only when the repository secrets
-`MSIX_CERTIFICATE_BASE64` and `MSIX_CERTIFICATE_PASSWORD` are configured.
+Pushing a `v*` tag runs [`release-download.yml`](.github/workflows/release-download.yml), which
+builds every installer with [`build-installers.yml`](.github/workflows/build-installers.yml) and
+attaches the 26 files to the GitHub release:
+
+| Platform | Architectures | Files |
+| --- | --- | --- |
+| Windows | x64, x86 | setup `.exe`, `.msi`, `.msix` |
+| macOS | Apple silicon, Intel | `.dmg`, `.pkg`, `.app.zip` |
+| Linux | x86_64, ARM64 | `.deb`, `.rpm`, `.AppImage`, `.tar.gz`, Arch package, Flatpak, Snap |
+
+The run fails if any of them is missing. Running the workflow by hand with a tag name publishes to
+that tag; without one it only builds.
+
+Signing:
+
+- **Windows:** Azure Artifact Signing signs all three formats when the repository variable
+  `ARTIFACT_SIGNING_ACCOUNT` and the settings listed at the top of `build-installers.yml` are
+  configured. Without it the `.exe` and `.msi` are unsigned, and the `.msix` is signed only when the
+  secrets `MSIX_CERTIFICATE_BASE64` and `MSIX_CERTIFICATE_PASSWORD` are set.
+- **macOS:** the app is signed ad hoc and not notarized.
+- **Linux:** the packages are not signed.
 
 The version lives in [`package.json`](package.json),
 [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) (the one installers use) and
-[`src-tauri/Cargo.toml`](src-tauri/Cargo.toml). Keep all three the same.
+[`src-tauri/Cargo.toml`](src-tauri/Cargo.toml). Keep all three the same. After publishing a release,
+update the website.
 
 ### Website
 
@@ -869,15 +895,17 @@ cd website
 python3 -m http.server 8000     # http://localhost:8000/
 ```
 
-It is deployed as a Cloudflare Worker with static assets by a workflow that runs on pushes to the
-`website` branch. See [website/README.md](website/README.md).
+It is deployed as a Cloudflare Worker with static assets, with `npx wrangler deploy` from
+`website/` or by a workflow that runs on pushes to the `website` branch. For a new release, follow
+[website/UPDATING.md](website/UPDATING.md); `python3 scripts/website.py check` reports anything
+stale. See also [website/README.md](website/README.md).
 
 ## Roadmap
 
 No dates yet.
 
-- [ ] A signed and notarized macOS `.dmg`
-- [ ] Published Linux packages
+- [ ] A signed and notarized macOS app
+- [ ] Signed Windows installers
 
 ## Feedback and support
 
