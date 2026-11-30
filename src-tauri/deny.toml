@@ -27,6 +27,14 @@ ignore = [
   # release of the rsa crate exists; revisit when 0.10 ships.
   { id = "RUSTSEC-2023-0071", reason = "RSA timing oracle; local tool that decrypts only on the user's request and serves no one" },
 
+  # curve25519-dalek 4.1.3: wrong results from the AVX-512 backend. In 4.x that backend is compiled
+  # only by a nightly compiler (build.rs sets `cfg(nightly)`); CI, the release workflows and the
+  # Linux installer image all build with stable, so it is not in any shipped binary. Only the fuzz
+  # targets use nightly, and they ship to no one. The fix is in 5.1.0, which needs ed25519-dalek and
+  # x25519-dalek 3.0; revisit with that upgrade, and drop this entry if a release ever moves to
+  # nightly. Added 2026-11-29.
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.x and releases build on stable; fix needs the dalek 3.0 upgrade" },
+
   # Unmaintained transitive dependencies pulled in by Tauri, not chosen here and not reachable from
   # the engine. They disappear when Tauri updates them.
   { id = "RUSTSEC-2024-0370", reason = "proc-macro-error: build-time only, via a Tauri macro dependency" },

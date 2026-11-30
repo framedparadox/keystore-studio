@@ -142,8 +142,16 @@ pub enum SigningKey<'a> {
 /// refused, so that a public key is never turned into an HMAC key by mistake.
 pub fn secret_from_text(text: &str, base64: bool) -> Res<zeroize::Zeroizing<Vec<u8>>> {
     let bytes = zeroize::Zeroizing::new(if base64 {
-        let compact: zeroize::Zeroizing<String> =
-            zeroize::Zeroizing::new(text.chars().filter(|c| !c.is_whitespace() && *c != '=').map(|c| match c { '+' => '-', '/' => '_', c => c }).collect());
+        let compact: zeroize::Zeroizing<String> = zeroize::Zeroizing::new(
+            text.chars()
+                .filter(|c| !c.is_whitespace() && *c != '=')
+                .map(|c| match c {
+                    '+' => '-',
+                    '/' => '_',
+                    c => c,
+                })
+                .collect(),
+        );
         B64URL.decode(compact.as_bytes()).map_err(|_| "the secret is not valid base64".to_string())?
     } else {
         text.as_bytes().to_vec()

@@ -9,7 +9,7 @@
     Name="io.keystorestudio.desktop"
     Publisher="__PUBLISHER__"
     Version="__VERSION__"
-    ProcessorArchitecture="x64" />
+    ProcessorArchitecture="__ARCH__" />
   <Properties>
     <DisplayName>Keystore Studio</DisplayName>
     <PublisherDisplayName>Keystore Studio</PublisherDisplayName>
