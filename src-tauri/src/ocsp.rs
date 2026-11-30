@@ -4,9 +4,13 @@
 //! OCSP answers one question — "is this exact certificate revoked?" — against a responder's
 //! current state, which is what browsers and `openssl ocsp` check in real time. This module builds
 //! the request, POSTs it to a URL from the certificate's `ocsp_urls` (or one the caller supplies),
-//! and verifies the responder's signature the same way `tsa.rs` verifies a timestamp token: against
-//! the responder's own certificate when the response carries one, falling back to the issuer when
-//! it signs responses itself.
+//! and decides how far the answer can be believed. OCSP usually travels over plain HTTP, so both
+//! of these must hold before "good" is reported (RFC 6960 §3.2 and §4.2.2.2):
+//!
+//! * it is signed by the issuer's own key, or by a certificate that the issuer signed, that is
+//!   inside its validity period and carries the `id-kp-OCSPSigning` extended key usage;
+//! * it is current: `thisUpdate` is not in the future, `nextUpdate` has not passed, and when there
+//!   is no `nextUpdate` the answer is either recent or echoes the nonce that was sent.
 //!
 //! This is the second outbound network request the app makes, after RFC 3161 timestamping; same
 //! `ureq` + `rustls` agent, same one-shot blocking POST, no retries.
@@ -16,16 +20,24 @@ use crate::oids::{self, oid};
 use crate::util::*;
 use crate::x509;
 use std::time::Duration;
+use x509_parser::prelude::{FromDer, X509Certificate};
 use yasna::Tag;
 
 /// Media types fixed by RFC 6960 appendix A.1/A.2.
 const REQUEST_TYPE: &str = "application/ocsp-request";
 const MAX_RESPONSE: u64 = 256 * 1024;
+/// Allowed difference between this computer's clock and the responder's.
+const CLOCK_SKEW: i64 = 5 * 60;
+/// How old `thisUpdate` may be in an answer that has neither a `nextUpdate` nor our nonce. Such a
+/// response says newer information is always available (RFC 6960 §2.4), so an old one is a replay.
+const MAX_AGE_WITHOUT_NEXT_UPDATE: i64 = 60 * 60;
 
 /// What the responder said about one certificate, for display.
 #[derive(Debug, Clone)]
 pub struct OcspResult {
-    /// "good", "revoked" or "unknown" (RFC 6960 §4.2.1 `CertStatus`).
+    /// "good", "revoked" or "unknown". This is the verdict, not just what the response says: an
+    /// answer that is unsigned, signed by someone not authorised for this issuer, or out of date
+    /// is "unknown".
     pub status: String,
     pub responder: String,
     pub produced_at: String,
@@ -35,8 +47,10 @@ pub struct OcspResult {
     pub revocation_reason: Option<String>,
     /// True once the responder's signature was checked against a certificate we trust for it.
     pub signature_valid: bool,
-    /// Set when the signature could not be checked (no responder certificate available).
+    /// Set when the signature does not verify under a key authorised to answer for this issuer.
     pub signature_warning: Option<String>,
+    /// Set when the response is signed correctly but is not current.
+    pub freshness_warning: Option<String>,
     pub url: String,
 }
 
@@ -52,6 +66,7 @@ impl OcspResult {
             revocation_reason: self.revocation_reason.clone(),
             signature_valid: self.signature_valid,
             signature_warning: self.signature_warning.clone(),
+            freshness_warning: self.freshness_warning.clone(),
             url: self.url.clone(),
         }
     }
@@ -132,23 +147,28 @@ fn response_status_text(code: u8) -> &'static str {
     }
 }
 
-/// GeneralizedTime content octets (no tag/length) as `"YYYY-MM-DD HH:MM:SS UTC"`.
-fn parse_generalized_time(body: &[u8]) -> Option<String> {
+/// GeneralizedTime content octets (no tag/length).
+fn parse_generalized_time(body: &[u8]) -> Option<Civil> {
     let text = std::str::from_utf8(body).ok()?;
     let trimmed = text.trim_end_matches('Z');
     let whole = trimmed.split('.').next()?;
-    Some(crate::util::parse_compact(whole)?.display())
+    parse_compact(whole)
 }
 
-/// Reads a `Time` (GeneralizedTime, tag+length included) and formats it, or "" if unreadable.
-fn read_time(der: &[u8]) -> String {
-    parse_generalized_time(der.get(2..).unwrap_or(&[])).unwrap_or_default()
+/// Reads a `Time` (GeneralizedTime, tag+length included). None if unreadable.
+fn read_time(der: &[u8]) -> Option<Civil> {
+    parse_generalized_time(der.get(2..).unwrap_or(&[]))
+}
+
+/// `"YYYY-MM-DD HH:MM:SS UTC"`, or "" if the time was unreadable.
+fn show_time(time: &Option<Civil>) -> String {
+    time.as_ref().map(Civil::display).unwrap_or_default()
 }
 
 fn read_cert_id(r: &mut yasna::BERReaderSeq) -> yasna::ASN1Result<CertId> {
     r.next().read_sequence(|r| {
         r.next().read_oid()?;
-        r.next().read_null()
+        r.read_optional(|r| r.read_null()).map(|_| ())
     })?;
     let issuer_name_hash = r.next().read_bytes()?;
     let issuer_key_hash = r.next().read_bytes()?;
@@ -162,8 +182,9 @@ struct SingleResponse {
     status: String,
     revocation_time: Option<String>,
     revocation_reason: Option<String>,
-    this_update: String,
-    next_update: Option<String>,
+    this_update: Option<Civil>,
+    /// Absent, or present (and then possibly unreadable).
+    next_update: Option<Option<Civil>>,
 }
 
 fn read_single_response(r: yasna::BERReader, want: &CertId) -> yasna::ASN1Result<SingleResponse> {
@@ -190,7 +211,7 @@ fn read_single_response(r: yasna::BERReader, want: &CertId) -> yasna::ASN1Result
                         Ok((time, reason))
                     })
                 })?;
-                ("revoked".to_string(), Some(read_time(&time)), reason.map(|c| x509::reason_name(c as u8).to_string()))
+                ("revoked".to_string(), Some(show_time(&read_time(&time))), reason.map(|c| x509::reason_name(c as u8).to_string()))
             }
             _ => {
                 r.next().read_tagged_implicit(Tag::context(2), |r| r.read_der())?;
@@ -240,7 +261,7 @@ fn parse_basic_response(basic_der: &[u8], want: &CertId) -> Res<Parsed> {
                         r.next().read_der()?;
                     }
                     let responder = read_responder_id(r.next())?;
-                    let produced_at = read_time(&r.next().read_der()?);
+                    let produced_at = show_time(&read_time(&r.next().read_der()?));
                     let mut matched = None;
                     r.next().read_sequence_of(|r| {
                         let single = read_single_response(r, want)?;
@@ -255,6 +276,7 @@ fn parse_basic_response(basic_der: &[u8], want: &CertId) -> Res<Parsed> {
                             r.read_sequence_of(|r| {
                                 r.read_sequence(|r| {
                                     let oid = r.next().read_oid()?;
+                                    r.read_optional(|r| r.read_bool())?;
                                     let value = r.next().read_bytes()?;
                                     if oid.components().as_slice() == oids::OCSP_NONCE {
                                         nonce_echoed = yasna::parse_der(&value, |r| r.read_bytes()).ok();
@@ -312,7 +334,23 @@ pub fn check(url: &str, subject_der: &[u8], issuer_der: &[u8]) -> Res<OcspResult
         return Err(format!("the OCSP responder answered HTTP {status}{}", http_body_hint(&body)));
     }
 
-    let (resp_status, basic_der) = yasna::parse_ber(&body, |r| {
+    evaluate(&body, &id, issuer_der, Some(&nonce), now_ts(), trimmed)
+}
+
+/// Judges an OCSP response a TLS server stapled to its handshake, by the same rules as a fetched
+/// one. No request was made, so there is no nonce to compare.
+pub fn evaluate_stapled(response: &[u8], subject_der: &[u8], issuer_der: &[u8]) -> Res<OcspResult> {
+    if response.len() as u64 > MAX_RESPONSE {
+        return Err("the stapled response is too large".into());
+    }
+    check_der_lengths(response)?;
+    let id = build_cert_id(subject_der, issuer_der)?;
+    evaluate(response, &id, issuer_der, None, now_ts(), "stapled to the TLS handshake")
+}
+
+/// Decides what the response body in answer to our request (`id`, `nonce`) establishes at `now`.
+fn evaluate(body: &[u8], id: &CertId, issuer_der: &[u8], nonce: Option<&[u8]>, now: i64, url: &str) -> Res<OcspResult> {
+    let (resp_status, basic_der) = yasna::parse_ber(body, |r| {
         r.read_sequence(|r| {
             let status = r.next().read_enum()? as u8;
             let basic = r.read_optional(|r| {
@@ -336,47 +374,80 @@ pub fn check(url: &str, subject_der: &[u8], issuer_der: &[u8]) -> Res<OcspResult
     }
     let basic_der = basic_der.ok_or("the OCSP responder reported success but included no response data")?;
 
-    let parsed = parse_basic_response(&basic_der, &id)?;
-    let single = parsed.matched.ok_or("the OCSP response does not answer about this certificate")?;
-    if let Some(echoed) = &parsed.nonce_echoed
-        && echoed != &nonce
+    let parsed = parse_basic_response(&basic_der, id)?;
+    let single = parsed.matched.as_ref().ok_or("the OCSP response does not answer about this certificate")?;
+    if let (Some(echoed), Some(sent)) = (&parsed.nonce_echoed, nonce)
+        && echoed != sent
     {
         return Err("the OCSP response echoed a different nonce than the one sent; discarding a possibly replayed response".into());
     }
 
-    let sig_alg = SigAlg::from_oid(&parsed.sig_oid).ok_or_else(|| format!("the OCSP response uses an unsupported signature algorithm ({})", oids::signature_algorithm_name(&parsed.sig_oid)))?;
-
-    // The signer is the certificate the response carries, when it is either the issuer itself or
-    // a certificate the issuer issued (the usual delegated OCSP-signing certificate), falling back
-    // to the issuer's own key when the responder sent no certificate and signed directly.
-    let issuer_summary = x509::cert_summary(issuer_der).ok();
-    let signer_spki = parsed
-        .certs
-        .iter()
-        .find(|c| x509::issued_by(c, issuer_der) || x509::cert_summary(c).ok().map(|s| s.subject_raw) == issuer_summary.as_ref().map(|s| s.subject_raw.clone()))
-        .and_then(|c| x509::cert_summary(c).ok())
-        .map(|s| s.spki);
-    let (signature_valid, signature_warning) = match signer_spki.or_else(|| issuer_summary.map(|s| s.spki)) {
-        Some(spki) => match keys::verify(&spki, sig_alg, &parsed.tbs_raw, &parsed.signature) {
-            Ok(true) => (true, None),
-            Ok(false) => (false, Some("the responder's signature does not match any available responder or issuer certificate".to_string())),
-            Err(err) => (false, Some(err)),
-        },
-        None => (false, Some("no certificate was available to check the responder's signature against".to_string())),
-    };
+    let signature_warning = verify_signer(&parsed, issuer_der, now).err();
+    let signature_valid = signature_warning.is_none();
+    let freshness_warning = if signature_valid { check_freshness(single, nonce.is_some() && parsed.nonce_echoed.is_some(), now).err() } else { None };
+    // An old "revoked" answer is still reported: revocation is not undone by the passage of time,
+    // and ignoring it would fail open. Nothing from an unauthorised signer is believed.
+    let revoked = signature_valid && single.status == "revoked";
+    let status = if signature_valid && (freshness_warning.is_none() || revoked) { single.status.clone() } else { "unknown".to_string() };
 
     Ok(OcspResult {
-        status: single.status,
-        responder: parsed.responder,
-        produced_at: parsed.produced_at,
-        this_update: single.this_update,
-        next_update: single.next_update,
-        revocation_time: single.revocation_time,
-        revocation_reason: single.revocation_reason,
+        status,
+        responder: parsed.responder.clone(),
+        produced_at: parsed.produced_at.clone(),
+        this_update: show_time(&single.this_update),
+        next_update: single.next_update.as_ref().map(show_time),
+        revocation_time: single.revocation_time.clone().filter(|_| revoked),
+        revocation_reason: single.revocation_reason.clone().filter(|_| revoked),
         signature_valid,
         signature_warning,
-        url: trimmed.to_string(),
+        freshness_warning,
+        url: url.to_string(),
     })
+}
+
+/// Ok when the response is signed by the issuer itself, or by a delegated OCSP-signing
+/// certificate that the issuer signed (RFC 6960 §4.2.2.2). Certificates carried in the response
+/// are untrusted input: matching the issuer's name proves nothing.
+fn verify_signer(parsed: &Parsed, issuer_der: &[u8], now: i64) -> Result<(), String> {
+    let sig_alg = SigAlg::from_oid(&parsed.sig_oid).ok_or_else(|| format!("the response uses an unsupported signature algorithm ({})", oids::signature_algorithm_name(&parsed.sig_oid)))?;
+    let signed_by = |spki: &[u8]| keys::verify(spki, sig_alg, &parsed.tbs_raw, &parsed.signature);
+    let issuer = x509::cert_summary(issuer_der)?;
+    let mut why = match signed_by(&issuer.spki) {
+        Ok(true) => return Ok(()),
+        Ok(false) => "the signature was not made with the issuer's key, and the response carries no certificate authorised to answer for the issuer".to_string(),
+        Err(err) => err,
+    };
+    for der in &parsed.certs {
+        let Ok((_, cert)) = X509Certificate::from_der(der) else { continue };
+        if !matches!(signed_by(cert.public_key().raw), Ok(true)) {
+            continue;
+        }
+        if !x509::issued_by(der, issuer_der) {
+            why = "the certificate that signed the response was not issued by the certificate's issuer".into();
+        } else if !cert.extended_key_usage().ok().flatten().is_some_and(|eku| eku.value.ocsp_signing) {
+            why = "the certificate that signed the response is not allowed to sign OCSP responses (no OCSP Signing extended key usage)".into();
+        } else if cert.validity().not_before.timestamp() > now + CLOCK_SKEW || cert.validity().not_after.timestamp() < now - CLOCK_SKEW {
+            why = "the certificate that signed the response has expired or is not valid yet".into();
+        } else {
+            return Ok(());
+        }
+    }
+    Err(why)
+}
+
+/// Ok when the signed answer describes the present.
+fn check_freshness(single: &SingleResponse, nonce_echoed: bool, now: i64) -> Result<(), String> {
+    let this_update = single.this_update.as_ref().ok_or("the response has no readable thisUpdate time")?;
+    if this_update.ts() > now + CLOCK_SKEW {
+        return Err(format!("the response is dated in the future (thisUpdate {})", this_update.display()));
+    }
+    match &single.next_update {
+        Some(None) => Err("the response has an unreadable nextUpdate time".into()),
+        Some(Some(next)) if next.ts() < now - CLOCK_SKEW => Err(format!("the response is out of date (its next update was due {})", next.display())),
+        Some(Some(_)) => Ok(()),
+        None if nonce_echoed || this_update.ts() >= now - MAX_AGE_WITHOUT_NEXT_UPDATE => Ok(()),
+        None => Err(format!("the response is old (thisUpdate {}), names no next update and does not echo the request's nonce, so it may be a replay", this_update.display())),
+    }
 }
 
 fn http_body_hint(body: &[u8]) -> String {
@@ -401,6 +472,7 @@ fn tidy_network_error(err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::PrivateKey;
 
     #[test]
     fn request_has_the_shape_rfc6960_requires() {
@@ -459,5 +531,212 @@ mod tests {
         }
         assert!(result.signature_valid, "responder signature should verify against the root CA");
         assert!(result.signature_warning.is_none());
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // What a response establishes. Built here so forged, delegated and stale answers can be made.
+    // ---------------------------------------------------------------------------------------------
+
+    const NOW: i64 = 1_800_000_000;
+    const DAY: i64 = 86_400;
+
+    struct Party {
+        key: PrivateKey,
+        cert: Vec<u8>,
+    }
+
+    /// A certificate for `cn`, signed by `by` (self-signed when None).
+    fn party(cn: &str, by: Option<&Party>, eku: &[&str], not_after: i64) -> Party {
+        let key = PrivateKey::generate("ECDSA", 0, Some("P-256")).unwrap();
+        let mut extensions = vec![x509::ext_basic_constraints(by.is_none(), None)];
+        extensions.extend(x509::ext_extended_key_usage(&eku.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap());
+        let signing = by.map(|p| &p.key).unwrap_or(&key);
+        let cert = x509::build_certificate(
+            x509::CertTemplate {
+                serial: random_serial(),
+                subject_der: x509::encode_dn(&x509::parse_dn(&format!("CN={cn}")).unwrap()),
+                not_before: NOW - 30 * DAY,
+                not_after,
+                spki_der: key.public_key_der().unwrap(),
+                extensions,
+            },
+            &x509::Signer { key: signing, cert_der: by.map(|p| p.cert.as_slice()), sig_alg: signing.default_sig_alg(None).unwrap() },
+        )
+        .unwrap();
+        Party { key, cert }
+    }
+
+    struct Answer {
+        status: u64,
+        this_update: i64,
+        next_update: Option<i64>,
+        nonce: Option<Vec<u8>>,
+    }
+
+    fn fresh() -> Answer {
+        Answer { status: 0, this_update: NOW - 60, next_update: Some(NOW + DAY), nonce: None }
+    }
+
+    fn respond(id: &CertId, signer: &Party, certs: &[&[u8]], answer: &Answer) -> Vec<u8> {
+        let alg = signer.key.default_sig_alg(None).unwrap();
+        let tbs = yasna::construct_der(|w| {
+            w.write_sequence(|w| {
+                w.next().write_tagged(Tag::context(1), |w| w.write_der(&x509::cert_summary(&signer.cert).unwrap().subject_raw));
+                w.next().write_der(&generalized_time_der(answer.this_update));
+                w.next().write_sequence(|w| {
+                    w.next().write_sequence(|w| {
+                        w.next().write_sequence(|w| {
+                            w.next().write_sequence(|w| {
+                                w.next().write_oid(&oid(oids::SHA1));
+                                w.next().write_null();
+                            });
+                            w.next().write_bytes(&id.issuer_name_hash);
+                            w.next().write_bytes(&id.issuer_key_hash);
+                            w.next().write_bigint_bytes(&id.serial, true);
+                        });
+                        match answer.status {
+                            0 => w.next().write_tagged_implicit(Tag::context(0), |w| w.write_null()),
+                            _ => w.next().write_tagged_implicit(Tag::context(1), |w| w.write_sequence(|w| w.next().write_der(&generalized_time_der(NOW - DAY)))),
+                        }
+                        w.next().write_der(&generalized_time_der(answer.this_update));
+                        if let Some(next) = answer.next_update {
+                            w.next().write_tagged(Tag::context(0), |w| w.write_der(&generalized_time_der(next)));
+                        }
+                    });
+                });
+                if let Some(nonce) = &answer.nonce {
+                    w.next().write_tagged(Tag::context(1), |w| {
+                        w.write_sequence(|w| {
+                            w.next().write_sequence(|w| {
+                                w.next().write_oid(&oid(oids::OCSP_NONCE));
+                                w.next().write_bytes(&yasna::construct_der(|w| w.write_bytes(nonce)));
+                            })
+                        })
+                    });
+                }
+            })
+        });
+        let signature = signer.key.sign(alg, &tbs).unwrap();
+        let basic = yasna::construct_der(|w| {
+            w.write_sequence(|w| {
+                w.next().write_der(&tbs);
+                alg.write_algorithm_id(w.next());
+                w.next().write_bitvec_bytes(&signature, signature.len() * 8);
+                if !certs.is_empty() {
+                    w.next().write_tagged(Tag::context(0), |w| {
+                        w.write_sequence(|w| {
+                            for c in certs {
+                                w.next().write_der(c);
+                            }
+                        })
+                    });
+                }
+            })
+        });
+        yasna::construct_der(|w| {
+            w.write_sequence(|w| {
+                w.next().write_enum(0);
+                w.next().write_tagged(Tag::context(0), |w| {
+                    w.write_sequence(|w| {
+                        w.next().write_oid(&oid(oids::PKIX_OCSP_BASIC));
+                        w.next().write_bytes(&basic);
+                    })
+                });
+            })
+        })
+    }
+
+    struct Case {
+        ca: Party,
+        id: CertId,
+    }
+
+    fn case() -> Case {
+        let ca = party("OCSP Test CA", None, &[], NOW + 365 * DAY);
+        let leaf = party("leaf.test", Some(&ca), &["serverAuth"], NOW + 30 * DAY);
+        let id = build_cert_id(&leaf.cert, &ca.cert).unwrap();
+        Case { ca, id }
+    }
+
+    fn verdict(c: &Case, body: &[u8]) -> OcspResult {
+        evaluate(body, &c.id, &c.ca.cert, Some(b"our-nonce"), NOW, "http://ocsp.test").unwrap()
+    }
+
+    #[test]
+    fn the_issuer_may_answer_directly_even_when_it_sends_certificates() {
+        let c = case();
+        let direct = verdict(&c, &respond(&c.id, &c.ca, &[], &fresh()));
+        assert_eq!((direct.status.as_str(), direct.signature_valid), ("good", true), "{direct:?}");
+        let unrelated = party("someone else", None, &[], NOW + DAY);
+        let with_certs = verdict(&c, &respond(&c.id, &c.ca, &[&unrelated.cert, &c.ca.cert], &fresh()));
+        assert_eq!((with_certs.status.as_str(), with_certs.signature_valid), ("good", true), "{with_certs:?}");
+    }
+
+    #[test]
+    fn a_self_signed_impostor_with_the_issuers_name_is_not_believed() {
+        let c = case();
+        let impostor = party("OCSP Test CA", None, &["OCSPSigning"], NOW + DAY);
+        for status in [0, 1] {
+            let r = verdict(&c, &respond(&c.id, &impostor, &[&impostor.cert], &Answer { status, ..fresh() }));
+            assert_eq!((r.status.as_str(), r.signature_valid), ("unknown", false), "{r:?}");
+            assert!(r.revocation_time.is_none() && r.signature_warning.is_some(), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_delegated_signer_needs_the_eku_the_issuers_signature_and_current_validity() {
+        let c = case();
+        let delegate = party("responder", Some(&c.ca), &["OCSPSigning"], NOW + DAY);
+        let ok = verdict(&c, &respond(&c.id, &delegate, &[&delegate.cert], &fresh()));
+        assert_eq!((ok.status.as_str(), ok.signature_valid), ("good", true), "{ok:?}");
+
+        // Any ordinary certificate the CA issued, such as a web server's.
+        let web = party("www", Some(&c.ca), &["serverAuth"], NOW + DAY);
+        let r = verdict(&c, &respond(&c.id, &web, &[&web.cert], &fresh()));
+        assert_eq!(r.status, "unknown");
+        assert!(r.signature_warning.as_deref().is_some_and(|w| w.contains("OCSP Signing")), "{r:?}");
+
+        let expired = party("old responder", Some(&c.ca), &["OCSPSigning"], NOW - DAY);
+        let r = verdict(&c, &respond(&c.id, &expired, &[&expired.cert], &fresh()));
+        assert_eq!(r.status, "unknown");
+        assert!(r.signature_warning.as_deref().is_some_and(|w| w.contains("expired")), "{r:?}");
+
+        // A delegate of another CA.
+        let other = party("other CA", None, &[], NOW + DAY);
+        let foreign = party("responder", Some(&other), &["OCSPSigning"], NOW + DAY);
+        let r = verdict(&c, &respond(&c.id, &foreign, &[&foreign.cert], &fresh()));
+        assert_eq!(r.status, "unknown");
+
+        // The authorised certificate attached, but somebody else's signature.
+        let r = verdict(&c, &respond(&c.id, &web, &[&delegate.cert], &fresh()));
+        assert_eq!(r.status, "unknown");
+    }
+
+    #[test]
+    fn stale_and_replayed_good_answers_are_unknown() {
+        let c = case();
+        let judge = |answer: Answer| verdict(&c, &respond(&c.id, &c.ca, &[], &answer));
+        let expired = judge(Answer { this_update: NOW - 10 * DAY, next_update: Some(NOW - DAY), ..fresh() });
+        assert_eq!(expired.status, "unknown");
+        assert!(expired.signature_valid && expired.freshness_warning.as_deref().is_some_and(|w| w.contains("out of date")), "{expired:?}");
+        // An echoed nonce does not revive a response past its own nextUpdate.
+        let echoed = judge(Answer { this_update: NOW - 10 * DAY, next_update: Some(NOW - DAY), nonce: Some(b"our-nonce".to_vec()), ..fresh() });
+        assert_eq!(echoed.status, "unknown");
+        let future = judge(Answer { this_update: NOW + DAY, next_update: Some(NOW + 2 * DAY), ..fresh() });
+        assert_eq!(future.status, "unknown");
+        let no_next_old = judge(Answer { this_update: NOW - 2 * DAY, next_update: None, ..fresh() });
+        assert_eq!(no_next_old.status, "unknown");
+        assert_eq!(judge(Answer { this_update: NOW - 60, next_update: None, ..fresh() }).status, "good");
+        assert_eq!(judge(Answer { this_update: NOW - 2 * DAY, next_update: None, nonce: Some(b"our-nonce".to_vec()), ..fresh() }).status, "good");
+        // Small clock differences are tolerated.
+        assert_eq!(judge(Answer { this_update: NOW + 120, ..fresh() }).status, "good");
+        assert_eq!(judge(Answer { next_update: Some(NOW - 120), ..fresh() }).status, "good");
+        // Old evidence of revocation still counts.
+        let revoked = judge(Answer { status: 1, this_update: NOW - 10 * DAY, next_update: Some(NOW - DAY), nonce: None });
+        assert_eq!(revoked.status, "revoked");
+        assert!(revoked.revocation_time.is_some() && revoked.freshness_warning.is_some(), "{revoked:?}");
+        // A different nonce is refused outright.
+        let body = respond(&c.id, &c.ca, &[], &Answer { nonce: Some(b"other".to_vec()), ..fresh() });
+        assert!(evaluate(&body, &c.id, &c.ca.cert, Some(b"our-nonce"), NOW, "http://ocsp.test").unwrap_err().contains("nonce"));
     }
 }

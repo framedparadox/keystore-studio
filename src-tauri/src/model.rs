@@ -13,6 +13,27 @@ pub struct X509ExtensionInfo {
     pub name: String,
     pub critical: bool,
     pub value: String,
+    /// The decoded entries of a signed certificate timestamp list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scts: Vec<SctInfo>,
+}
+
+/// One signed certificate timestamp (RFC 6962 §3.2): a Certificate Transparency log's promise to
+/// include the certificate. The signature is shown, not verified: that needs the log's key.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct SctInfo {
+    /// 1 for the only version in use.
+    pub version: u16,
+    /// SHA-256 of the log's public key, as `openssl x509 -text` prints it and in the base64 form
+    /// log lists use.
+    pub log_id: String,
+    pub log_id_base64: String,
+    /// UTC with milliseconds.
+    pub timestamp: String,
+    pub signature_algorithm: String,
+    pub signature: String,
+    /// Hex of the CT extensions field; empty when there are none.
+    pub extensions: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -30,6 +51,9 @@ pub struct CertificateInfo {
     pub is_ca: bool,
     pub path_len: Option<u32>,
     pub self_signed: bool,
+    /// Names itself as issuer, but this app cannot compute the signature (Ed448, for one), so
+    /// it is labelled self-signed without being treated as verified.
+    pub self_signature_unverified: bool,
     pub public_key_algorithm: String,
     pub key_size: u32,
     pub curve: Option<String>,
@@ -50,6 +74,9 @@ pub struct CertificateInfo {
     pub ocsp_urls: Vec<String>,
     #[serde(default)]
     pub ca_issuer_urls: Vec<String>,
+    /// Reasons the public key can be factored (see `weakkey`), empty for every sound key.
+    #[serde(default)]
+    pub key_weaknesses: Vec<String>,
     pub pem: String,
 }
 
@@ -114,6 +141,9 @@ pub struct KeystoreFile {
     /// Entries in the file the app could not represent. Saving over the file drops them.
     #[serde(default)]
     pub omitted_entries: usize,
+    /// How the file on disk protects its contents (what is visible without decrypting anything).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<crate::container::Report>,
 }
 
 /// Inputs for building a PKCS#12 (.p12/.pfx) straight from a certificate and its private key.
@@ -193,6 +223,35 @@ pub struct GenerateKeyPairInput {
     pub ocsp_urls: Vec<String>,
     #[serde(default)]
     pub ca_issuer_urls: Vec<String>,
+    #[serde(default)]
+    pub extra: IssueExtensions,
+}
+
+/// Optional extensions for a certificate being issued (see `issueext`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct IssueExtensions {
+    /// Name constraints of a CA: `DNS:`, `IP:net/prefix`, `email:`, `URI:` or `dirName:` entries.
+    #[serde(default)]
+    pub permitted_names: Vec<String>,
+    #[serde(default)]
+    pub excluded_names: Vec<String>,
+    /// Certificate policy OIDs, each optionally followed by a CPS URL.
+    #[serde(default)]
+    pub policies: Vec<String>,
+    /// TLS feature status_request ("OCSP must-staple").
+    #[serde(default)]
+    pub must_staple: bool,
+    #[serde(default)]
+    pub custom: Vec<CustomExtension>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CustomExtension {
+    pub oid: String,
+    #[serde(default)]
+    pub critical: bool,
+    /// The extension value as hex DER.
+    pub der_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +272,9 @@ pub struct CsrOptions {
     /// Override SANs; defaults to the entry certificate's SANs.
     pub sans: Option<Vec<String>>,
     pub signature_hash: Option<String>,
+    /// PKCS#9 challengePassword, when the CA asks for one. Stored in the request in clear text.
+    #[serde(default)]
+    pub challenge_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +298,9 @@ pub struct CsrInfo {
     #[serde(default)]
     pub extended_key_usage: Vec<String>,
     pub extensions: Vec<X509ExtensionInfo>,
+    /// True when the request carries a challengePassword attribute.
+    #[serde(default)]
+    pub challenge_password: bool,
     pub public_key_sha256: String,
     pub pem: String,
 }
@@ -280,6 +345,37 @@ pub struct SignCsrInput {
     pub ocsp_urls: Vec<String>,
     #[serde(default)]
     pub ca_issuer_urls: Vec<String>,
+    /// RSA signature digest of the issuing CA ("SHA-256", "SHA-384", "SHA-512").
+    #[serde(default)]
+    pub signature_hash: Option<String>,
+    /// Renewal: the certificate (PEM) this one replaces, for the same key. Its extensions are
+    /// carried over unchanged, and the usage, name and distribution inputs above are ignored.
+    #[serde(default)]
+    pub renew_from_pem: Option<String>,
+    /// Ignored for a renewal, which keeps the old certificate's extensions.
+    #[serde(default)]
+    pub extra: IssueExtensions,
+}
+
+/// Re-issue an existing certificate under a CA: same subject, key and extensions, new issuer.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CrossSignInput {
+    pub certificate_pem: String,
+    /// Days from now. None keeps the old certificate's dates.
+    #[serde(default)]
+    pub validity_days: Option<u32>,
+    /// Replaces the path length constraint of a CA certificate.
+    #[serde(default)]
+    pub path_len: Option<u32>,
+    #[serde(default)]
+    pub signature_hash: Option<String>,
+    /// Revocation and issuer addresses of the new CA; the old issuer's are dropped.
+    #[serde(default)]
+    pub crl_distribution_points: Vec<String>,
+    #[serde(default)]
+    pub ocsp_urls: Vec<String>,
+    #[serde(default)]
+    pub ca_issuer_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +386,9 @@ pub struct SignedCertificateResult {
     /// Set when the requested lifetime was shortened to the CA certificate's expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validity_note: Option<String>,
+    /// Extensions the CSR asked for that the certificate does not carry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_copied: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,6 +473,7 @@ pub struct OcspInfo {
     pub revocation_reason: Option<String>,
     pub signature_valid: bool,
     pub signature_warning: Option<String>,
+    pub freshness_warning: Option<String>,
     pub url: String,
 }
 
@@ -402,6 +502,17 @@ pub struct JwtInfo {
     pub signature_b64url: String,
 }
 
+/// A throwaway token and the new key it was signed with, for trying the JWT encoder and decoder.
+#[derive(Debug, Clone, Serialize)]
+pub struct JwtExample {
+    pub token: String,
+    /// Set for HS algorithms; the key is the text's own bytes.
+    pub secret: Option<String>,
+    /// Set for the others.
+    pub private_key_pem: Option<String>,
+    pub public_key_pem: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtVerifyResult {
     pub valid: bool,
@@ -425,15 +536,51 @@ pub struct TlsInspectionResult {
     pub host: String,
     pub port: u16,
     pub address: String,
+    /// The addresses considered: all the name resolved to, or the one chosen.
+    pub addresses: Vec<String>,
+    /// The name the certificate was checked against.
+    pub server_name: String,
+    /// The server name indication sent; none for an IP address or when switched off.
+    pub sni_sent: Option<String>,
+    pub starttls: Option<String>,
+    /// The plaintext exchange before the handshake. It never holds credentials.
+    pub starttls_transcript: Vec<String>,
     pub protocol: String,
     pub cipher_suite: String,
     pub alpn: Option<String>,
+    pub alpn_offered: Vec<String>,
     pub trusted: bool,
     pub verification_error: Option<String>,
+    /// What the chain was checked against, in words.
+    pub trust_source: String,
     pub hostname_matches: bool,
     pub certificates: Vec<CertificateInfo>,
+    pub client_auth: ClientAuthInfo,
+    pub stapled_ocsp: Option<StapledOcsp>,
     pub handshake_ms: u64,
     pub inspected_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ClientAuthInfo {
+    /// The server sent a certificate request.
+    pub requested: bool,
+    /// CA names the server said it accepts; empty when it named none.
+    pub acceptable_issuers: Vec<String>,
+    /// A client certificate was chosen for this run.
+    pub offered: bool,
+    /// Subject of the certificate actually sent.
+    pub sent_subject: Option<String>,
+    /// Why the server refused, when it did so during or just after the handshake.
+    pub rejected: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StapledOcsp {
+    pub byte_length: usize,
+    /// The verdict, when the response could be evaluated.
+    pub info: Option<OcspInfo>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -461,6 +608,9 @@ pub struct DetectionResult {
     pub crl: Option<CrlInfo>,
     pub key: Option<KeyInfo>,
     pub jwt: Option<JwtInfo>,
+    /// An OpenSSH certificate, which has none of the X.509 fields above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_certificate: Option<crate::sshcert::SshCertificate>,
     pub keystore_format: Option<String>,
     pub warnings: Vec<String>,
     pub sha256: String,
@@ -483,6 +633,9 @@ pub struct JarSignResult {
     pub signature_algorithm: String,
     pub digest_algorithm: String,
     pub entries_signed: usize,
+    /// Signature files of earlier signers that were taken out; signing replaces them.
+    #[serde(default)]
+    pub removed_signatures: Vec<String>,
     pub manifest_preview: String,
     pub signature_file_name: String,
     pub signed_at: String,

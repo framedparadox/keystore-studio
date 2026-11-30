@@ -2256,3 +2256,50 @@ main > section,
     transition: none;
   }
 }
+
+/* ---------- Screenshot note ---------- */
+.shot-note {
+  margin-top: 18px;
+  text-align: center;
+  color: var(--muted);
+}
+
+/* ---------- Gallery (what is coming in the next version) ---------- */
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  gap: 40px 24px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.gallery-item {
+  min-width: 0;
+}
+.gallery-item .win {
+  display: block;
+  margin: 0;
+  color: inherit;
+  text-decoration: none;
+}
+.gallery-item .win-body {
+  display: block;
+}
+.gallery-item h3 {
+  margin: 16px 0 4px;
+  font-size: 17px;
+}
+.gallery-item p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.5;
+}
+.gallery-more {
+  justify-content: center;
+  margin-top: 40px;
+}
+.gallery-foot {
+  margin-top: 18px;
+  text-align: center;
+}

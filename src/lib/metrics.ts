@@ -1,3 +1,4 @@
+import { claimsSelfSigned, PASSWORD_ALGORITHM } from "./keystore";
 import { KeystoreEntry, KeystoreFile } from "../types/crypto";
 
 /*
@@ -139,7 +140,7 @@ export const ageBuckets = (entries: KeystoreEntry[]): Bucket[] => {
 export const algorithmMix = (entries: KeystoreEntry[]): Bucket[] => {
   const map = new Map<string, number>();
   for (const e of entries) {
-    const family = e.algorithm.startsWith("Hmac") ? "HMAC" : e.algorithm || "Unknown";
+    const family = e.algorithm === PASSWORD_ALGORITHM ? "Password" : e.algorithm.startsWith("Hmac") ? "HMAC" : e.algorithm || "Unknown";
     map.set(family, (map.get(family) ?? 0) + 1);
   }
   return [...map.entries()].map(([label, count]) => ({ key: label, label, count })).sort((a, b) => b.count - a.count);
@@ -207,6 +208,25 @@ const sameKey = (a: KeystoreEntry, b: KeystoreEntry) => {
   return !!a.public_key_pem && a.public_key_pem.replace(/\s+/g, "") === (b.public_key_pem ?? "").replace(/\s+/g, "");
 };
 
+const SCT_LIST_OID = "1.3.6.1.4.1.11129.2.4.2";
+
+/** CA/Browser Forum maximum validity of a publicly trusted TLS certificate, by issuance date. */
+const PUBLIC_TLS_CAPS: [number, number][] = [
+  [Date.UTC(2029, 2, 15) / 1000, 47],
+  [Date.UTC(2027, 2, 15) / 1000, 100],
+  [Date.UTC(2026, 2, 15) / 1000, 200],
+];
+
+/** The cap, in days, for a certificate whose validity starts at `notBefore` (Unix seconds). */
+export const publicTlsLifetimeCap = (notBefore: number): number => PUBLIC_TLS_CAPS.find(([from]) => notBefore >= from)?.[1] ?? 398;
+
+/**
+ * Findings about the keystore files themselves (see the engine's container report), as audit rows.
+ * Keystores that are locked, unsaved or in a format without a report have none.
+ */
+export const containerFindings = (keystores: KeystoreFile[]) =>
+  keystores.flatMap((keystore) => (keystore.container?.findings ?? []).map((finding) => ({ keystore, finding })));
+
 /** Security findings for one entry, most severe first. */
 export interface Finding {
   severity: "critical" | "high" | "medium" | "low";
@@ -223,9 +243,9 @@ export function findingsFor(entry: KeystoreEntry, ctx?: { format?: string; sibli
   else if (status === "warning") out.push({ severity: "medium", title: "Renew soon", detail: `Expires in ${days} days.` });
   for (const r of entry.weak_reasons) out.push({ severity: "high", title: "Weak cryptography", detail: r });
   const leaf = entry.certificate_chain[0];
-  if (entry.entry_type === "KeyPair" && leaf && leaf.self_signed && !leaf.is_ca && leaf.extended_key_usage.some((u) => u.includes("Server")))
+  if (entry.entry_type === "KeyPair" && leaf && claimsSelfSigned(leaf) && !leaf.is_ca && leaf.extended_key_usage.some((u) => u.includes("Server")))
     out.push({ severity: "low", title: "Self-signed server certificate", detail: "Browsers and clients will not trust it unless pinned." });
-  if (entry.entry_type === "KeyPair" && leaf && !leaf.self_signed && entry.chain_length === 1)
+  if (entry.entry_type === "KeyPair" && leaf && !claimsSelfSigned(leaf) && entry.chain_length === 1)
     out.push({ severity: "low", title: "Incomplete chain", detail: "The issuing CA certificate is not stored with this key; some clients cannot build the chain." });
   if (entry.locked) out.push({ severity: "low", title: "Key locked", detail: "The private key uses a separate key password and is unavailable until unlocked." });
   // A property of the keystore, not of this entry: one "Save as PKCS#12" fixes every entry in it.
@@ -234,13 +254,25 @@ export function findingsFor(entry: KeystoreEntry, ctx?: { format?: string; sibli
   if (ctx?.format === "JKS") out.push({ severity: "low", title: "JKS store", detail: "JKS integrity is SHA-1 and the key wrap is proprietary. Save as PKCS#12." });
   if (leaf && entry.entry_type !== "SecretKey" && leaf.extended_key_usage.some((u) => u.includes("Server")) && leaf.sans.length === 0)
     out.push({ severity: "medium", title: "No subject alternative name", detail: "TLS clients match the hostname against the SAN, not the common name." });
-  if (leaf && leaf.extended_key_usage.some((u) => u.includes("Server"))) {
-    const life = Math.round((leaf.not_after - leaf.not_before) / 86_400);
-    if (life > 398) out.push({ severity: "low", title: "Long server lifetime", detail: `Valid for ${life} days. Public TLS certificates are capped at 398 days.` });
+  // A self-signed certificate is never publicly trusted, so no public limit applies to it.
+  if (leaf && !claimsSelfSigned(leaf) && !leaf.is_ca && leaf.extended_key_usage.some((u) => u.includes("Server"))) {
+    const cap = publicTlsLifetimeCap(leaf.not_before);
+    const seconds = leaf.not_after - leaf.not_before;
+    if (seconds > cap * 86_400) {
+      const life = Math.ceil(seconds / 86_400);
+      const rule = `A publicly trusted TLS certificate issued on ${new Date(leaf.not_before * 1000).toISOString().slice(0, 10)} may be valid for at most ${cap} days`;
+      // Embedded Certificate Transparency timestamps are what publicly trusted certificates carry.
+      // Without them this is most likely a private CA's certificate, which the limit does not bind.
+      out.push(
+        leaf.extensions.some((x) => x.oid === SCT_LIST_OID)
+          ? { severity: "medium", title: "Exceeds public TLS lifetime", detail: `Valid for ${life} days. ${rule}; this one carries Certificate Transparency timestamps, as public certificates do.` }
+          : { severity: "low", title: "Long server lifetime", detail: `Valid for ${life} days. ${rule}. The limit does not apply to certificates from a private CA.` }
+      );
+    }
   }
-  if (leaf?.is_ca && !leaf.self_signed && leaf.path_len == null)
+  if (leaf?.is_ca && !claimsSelfSigned(leaf) && leaf.path_len == null)
     out.push({ severity: "low", title: "Subordinate CA without a path length", detail: "Set a path length so this CA cannot issue further CAs without a limit." });
-  if (entry.entry_type === "TrustedCertificate" && leaf && !leaf.self_signed) {
+  if (entry.entry_type === "TrustedCertificate" && leaf && !claimsSelfSigned(leaf)) {
     const issuerOpen = ctx?.siblings?.some((s) => s.id !== entry.id && s.subject === entry.issuer);
     if (!issuerOpen) out.push({ severity: "low", title: "Trust anchor not open", detail: "No open certificate has this issuer's subject." });
   }

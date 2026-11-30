@@ -1,16 +1,19 @@
 import React, { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { ArrowRight, CheckCircle2, ChevronLeft, FileOutput, FolderOpen, Lock, Repeat, Sparkles, Unlock } from "lucide-react";
-import type { ConvertResult, DataSource, DetectionResult, KeystoreEntry, KeystoreFile, KeystoreFormat, OpenKeystore, PemBundleOptions, Pkcs12Profile } from "../types/crypto";
+import { ArrowRight, CheckCircle2, ChevronLeft, ClipboardPaste, FileOutput, FolderOpen, Link2, Lock, Repeat, Sparkles, Unlock, X } from "lucide-react";
+import type { CertificateInfo, ConvertResult, DataSource, DetectionResult, KeystoreEntry, KeystoreFile, KeystoreFormat, OpenKeystore, PemBundleOptions, Pkcs12Profile } from "../types/crypto";
 import { Pkcs12ProfileSelect } from "../components/KeystoreDialogs";
 import { KEYSTORE_FORMATS } from "../types/crypto";
 import { api, errorMessage } from "../lib/api";
-import { FILTERS, baseName, pickFile, pickSavePath, type FileFilter } from "../lib/files";
+import { FILTERS, baseName, pickFile, pickFiles, pickSavePath, type FileFilter } from "../lib/files";
+import { useIssuerPath } from "../lib/issuers";
+import { useCertificatePool } from "../components/CertificateDialogs";
+import { ChainTree } from "../components/CertificateView";
 import { FORMAT_EXTENSION, FORMAT_INFO, byTypeThenAlias, cnOf, entryTypeName, saveProblems } from "../lib/keystore";
 import { CERT_OUTPUTS, CONVERTERS, KEY_OUTPUTS, PEM_LABELS, PUBLIC_OUTPUTS, cliHint, converterInfo, outputName, type ConverterId, type OutputTarget } from "../lib/convert";
 import { useStore } from "../state/store";
-import { Alert, Badge, Button, Card, Checkbox, CodeBlock, OptionList, Page, PageHeader, PasswordInput, Segmented, Select, Spinner, TextInput, useToast } from "../components/ui";
+import { Alert, Badge, Button, Card, Checkbox, CodeBlock, OptionList, Page, PageHeader, PasswordInput, Segmented, Select, Spinner, TextArea, TextInput, useToast } from "../components/ui";
 import { FileOrText, usePkcs12Builder } from "../components/AddEntryDialogs";
 import { EntryIcon } from "../components/entry";
 import { TerminalHint } from "../components/Terminal";
@@ -210,31 +213,152 @@ const Hint: React.FC<{ command: string | null }> = ({ command }) => (command ? <
 
 // =========================================================================== certificate
 
+/**
+ * Root and intermediate certificates added to a leaf: from files, pasted text, or found among the
+ * certificates open in the app. Shows the chain they make with the input as a tree.
+ */
+const ChainBuilder: React.FC<{ input: CertificateInfo[]; added: CertificateInfo[]; setAdded: (list: CertificateInfo[]) => void }> = ({ input, added, setAdded }) => {
+  const toast = useToast();
+  const pool = useCertificatePool();
+  const [pasting, setPasting] = useState(false);
+  const [pasted, setPasted] = useState("");
+  const [busy, setBusy] = useState(false);
+  const leaf = input[0];
+  const have = new Set([...input, ...added].map((c) => c.sha256_fingerprint));
+  const add = (certs: CertificateInfo[]) => {
+    const fresh = certs.filter((c, i) => !have.has(c.sha256_fingerprint) && certs.findIndex((x) => x.sha256_fingerprint === c.sha256_fingerprint) === i);
+    if (!fresh.length) toast.info(certs.length ? "Those certificates are already in the chain." : "No certificate found.");
+    else setAdded([...added, ...fresh]);
+    return fresh.length;
+  };
+  const read = async (sources: DataSource[]) => {
+    setBusy(true);
+    try {
+      const found = (await Promise.all(sources.map((src) => api.examineData(src, null)))).flatMap((r) => r.certificates);
+      return add(found);
+    } catch (err) {
+      toast.error(errorMessage(err));
+      return 0;
+    } finally {
+      setBusy(false);
+    }
+  };
+  const fromFiles = async () => {
+    try {
+      const paths = await pickFiles("Add root and intermediate certificates", [FILTERS.certificates]);
+      if (paths.length) await read(paths.map((path) => ({ path })));
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  };
+  const above = useIssuerPath(leaf, [...input.slice(1), ...added]);
+  const chain = leaf ? [leaf, ...above] : [];
+  // Issuers of the top of what is there so far, among everything open.
+  const top = chain[chain.length - 1];
+  const higher = useIssuerPath(top && !top.self_signed ? top : undefined, pool);
+  const suggestions = higher.filter((c) => !have.has(c.sha256_fingerprint));
+  const loose = added.filter((c) => !chain.includes(c));
+  return (
+    <div className="space-y-3" data-testid="convert-chain">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" icon={FolderOpen} onClick={() => void fromFiles()} disabled={busy || !leaf} data-testid="convert-chain-files">
+          Add files…
+        </Button>
+        <Button size="sm" icon={ClipboardPaste} onClick={() => setPasting((v) => !v)} disabled={busy || !leaf} aria-expanded={pasting} data-testid="convert-chain-paste">
+          Paste…
+        </Button>
+        <Button
+          size="sm"
+          icon={Link2}
+          onClick={() => add(suggestions)}
+          disabled={busy || !suggestions.length}
+          title={suggestions.length ? suggestions.map((c) => cnOf(c.subject)).join(" → ") : "No issuer of this certificate is open"}
+          data-testid="convert-chain-find"
+        >
+          {suggestions.length ? `Add ${suggestions.length} issuer${suggestions.length === 1 ? "" : "s"} from open certificates` : "Find among open certificates"}
+        </Button>
+        {busy && <Spinner />}
+      </div>
+      {pasting && (
+        <div className="space-y-2">
+          <TextArea mono rows={6} label="Root or intermediate certificates (PEM)" placeholder="-----BEGIN CERTIFICATE-----" value={pasted} onChange={(e) => setPasted(e.target.value)} data-testid="convert-chain-text" />
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={!pasted.trim() || busy}
+            onClick={async () => {
+              if (await read([{ text: pasted }])) {
+                setPasted("");
+                setPasting(false);
+              }
+            }}
+            data-testid="convert-chain-add"
+          >
+            Add to chain
+          </Button>
+        </div>
+      )}
+      {leaf && (
+        <div className="rounded-card border border-line px-4 py-3 space-y-2">
+          <ChainTree chain={chain} complete={chain[chain.length - 1].self_signed} />
+          {added.length > 0 && (
+            <ul className="flex flex-wrap gap-1.5 pt-1" aria-label="Added certificates">
+              {added.map((c) => (
+                <li key={c.sha256_fingerprint}>
+                  <span className="inline-flex items-center gap-1 h-6 pl-2 pr-1 rounded-control border border-line bg-surface-2 text-[12px] text-ink-2">
+                    {cnOf(c.subject)}
+                    {loose.includes(c) && <span className="text-warning" title="Did not issue any certificate in the chain"> · not linked</span>}
+                    <button type="button" onClick={() => setAdded(added.filter((x) => x !== c))} aria-label={`Remove ${cnOf(c.subject)}`} className="w-4 h-4 flex items-center justify-center rounded hover:bg-surface-3 cursor-pointer">
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const CertificatePanel: React.FC = () => {
+  const { converterInput, clearConverterInput, desktop } = useStore();
   const runner = useRunner();
   const [path, setPath] = useState<string | null>(null);
-  const [text, setText] = useState("");
+  const [text, setText] = useState(converterInput ?? "");
   const [target, setTarget] = useState("pem");
   const [order, setOrder] = useState(true);
+  const [added, setAdded] = useState<CertificateInfo[]>([]);
+  useEffect(() => {
+    if (converterInput !== null) clearConverterInput();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Certificates added for one input must not be written into the conversion of another.
+  useEffect(() => setAdded([]), [path, text]);
   const source = sourceOf(path, text);
-  const detection = useDetection(source, "");
+  const detection = useDetection(desktop ? source : null, "");
   const t = CERT_OUTPUTS.find((o) => o.value === target)!;
   const first = detection.result?.certificates[0];
   const stem = first ? cnOf(first.subject) : "certificate";
-  const convert = (out: string | null) => api.convertCertificates(source!, target, order, out);
+  const total = (detection.result?.certificates.length ?? 0) + added.length;
+  const convert = (out: string | null) => api.convertCertificates(source!, target, order, out, added.map((c) => c.pem).join(""));
   return (
     <Layout
       form={
         <>
+          {!desktop && <Alert tone="info">Certificate conversion requires the Keystore Studio desktop app.</Alert>}
           <Step title="Certificate or chain" hint="PEM, DER, PKCS#7 or PkiPath">
-            <FileOrText label="Input" filters={[FILTERS.certificates]} path={path} setPath={setPath} text={text} setText={setText} placeholder="-----BEGIN CERTIFICATE-----" testId="convert-input" />
+            <FileOrText label="Input" filters={[FILTERS.certificates]} path={path} setPath={setPath} text={text} setText={setText} placeholder="-----BEGIN CERTIFICATE-----" testId="convert-input" fileDisabled={!desktop} />
             <Detected {...detection} />
+          </Step>
+          <Step title="Root and intermediate certificates" hint="Optional. Added to the leaf in every format that holds a chain.">
+            <ChainBuilder input={detection.result?.certificates ?? []} added={added} setAdded={setAdded} />
           </Step>
           <Step title="Output format">
             <OptionList label="Certificate output format" value={target} onChange={setTarget} options={targetOptions(CERT_OUTPUTS)} columns={2} />
-            {detection.result && detection.result.certificates.length > 1 && target === "der" && (
+            {total > 1 && target === "der" && (
               <Alert tone="warning" className="mt-3">
-                The input holds {detection.result.certificates.length} certificates. DER keeps only the first; choose PEM or PKCS#7 to keep them all.
+                The chain holds {total} certificates. DER keeps only the first; choose PEM or PKCS#7 to keep them all.
               </Alert>
             )}
             <div className="mt-3">
@@ -243,7 +367,7 @@ const CertificatePanel: React.FC = () => {
           </Step>
           <Actions
             runner={runner}
-            disabled={!source}
+            disabled={!source || !desktop}
             onSave={() => runner.save(convert, { title: "Save converted certificate", input: path, stem, ext: t.ext })}
             onPreview={t.text ? () => runner.preview(convert) : undefined}
             previewHint={t.text ? undefined : "Binary output cannot be previewed"}
@@ -342,7 +466,7 @@ const PrivateKeyPanel: React.FC = () => {
     <Layout
       form={
         <>
-          <Step title="Private key" hint="PKCS#8, encrypted PKCS#8, PKCS#1, SEC1, OpenSSH or JWK">
+          <Step title="Private key" hint="PKCS#8, encrypted PKCS#8, PKCS#1, SEC1, OpenSSH, PuTTY .ppk or JWK">
             <div className="space-y-3">
               <FileOrText label="Input" filters={[FILTERS.keys]} path={path} setPath={setPath} text={text} setText={setText} placeholder="-----BEGIN PRIVATE KEY-----" testId="convert-input" />
               <PasswordInput label="Password of the input key (only if it is encrypted)" value={inPw} onChange={setInPw} data-testid="convert-input-password" />
@@ -351,8 +475,8 @@ const PrivateKeyPanel: React.FC = () => {
           </Step>
           <Step title="Output format">
             <OptionList label="Private key output format" value={target} onChange={setTarget} options={targetOptions(KEY_OUTPUTS)} columns={2} />
-            {target === "openssh" && (
-              <TextInput className="mt-3" label="Comment" value={comment} onChange={(e) => setComment(e.target.value)} placeholder="user@host" hint="Stored in the key and shown by ssh-keygen -l." data-testid="convert-comment" />
+            {(target === "openssh" || target.startsWith("ppk")) && (
+              <TextInput className="mt-3" label="Comment" value={comment} onChange={(e) => setComment(e.target.value)} placeholder="user@host" hint={target === "openssh" ? "Stored in the key and shown by ssh-keygen -l." : "Stored in the key and shown by PuTTYgen and Pageant."} data-testid="convert-comment" />
             )}
             {takesPassword && (
               <div className="grid grid-cols-2 gap-3 mt-3">

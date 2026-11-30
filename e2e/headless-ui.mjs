@@ -15,6 +15,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import tls from "node:tls";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -140,12 +141,29 @@ const shot = async (name) => {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, `${name}.png`), await driver.takeScreenshot(), "base64");
 };
+/** Opens a certificate's inspector by clicking its row (the list has no Inspect button). */
+const openCertRow = (name) =>
+  driver.executeScript(`const row = [...document.querySelectorAll('[data-testid="certificates-page"] tbody tr')].find((tr) => tr.querySelector('[data-testid="entry-alias"]')?.textContent.trim() === arguments[0]);
+     if (!row) throw new Error("no row for " + arguments[0]); row.click();`, name);
 const waitText = (text, timeout = 15000) =>
   driver.wait(async () => (await driver.findElement(By.tagName("body")).getText()).includes(text), timeout, `never saw "${text}"`);
+
+/** A stand-in for crt.sh that serves a recorded reply; the engine is pointed at it. */
+const ctRequests = [];
+async function startCt() {
+  const ct = http.createServer((req, res) => {
+    ctRequests.push(req.url);
+    res.writeHead(200, { "Content-Type": "application/json" }).end(fs.readFileSync(path.join(ROOT, "src-tauri/tests/fixtures/crtsh-example.com.json")));
+  });
+  await new Promise((r) => ct.listen(0, "127.0.0.1", r));
+  ct.unref();
+  process.env.XKS_CT_BASE = `http://127.0.0.1:${ct.address().port}`;
+}
 
 async function run() {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const exists = async (css) => (await driver.findElements(By.css(css))).length > 0;
+  await startCt();
   bridgePort = await startEngine();
   log(`engine on ${bridgePort}`);
   const webPort = await startServer(bridgePort);
@@ -320,6 +338,13 @@ async function run() {
         iconOnly: !button.textContent.trim(), pressed: button.getAttribute('aria-pressed'), inTabs: !!button.closest('[role="tablist"]'),
         tabStop: document.querySelector('[role="tablist"] [role="tab"][tabindex="0"]')?.id };`);
     if (!help.sameRow || !help.toRight || help.width < 319 || !help.iconOnly || help.pressed !== "true" || help.inTabs || help.tabStop !== "settings-tab-general") throw new Error(`Help search or navigation has an unexpected layout: ${JSON.stringify(help)}`);
+    for (const group of ["certificates", "entries", "locks", "status", "navigation", "conversions", "actions"]) {
+      if (!(await exists(`[data-testid="legend-${group}"]`))) throw new Error(`the icon legend has no ${group} group`);
+    }
+    await driver.executeScript(`document.querySelector('[data-testid="icon-legend"]').scrollIntoView()`);
+    await shot("34-help-icon-legend");
+    await setField("help-search", "intermediate certificate");
+    if (!(await exists('[data-testid="legend-certificates"] .lucide-shield-intermediate'))) throw new Error("Help search did not show the intermediate icon");
     await setField("help-search", "master key");
     if (!(await exists('[data-testid="help-topic-vault"]'))) throw new Error("Help search did not return the vault topic");
     await setField("help-search", "zzzz-no-help-match");
@@ -345,7 +370,8 @@ async function run() {
     const info = await driver.executeScript(
       "return window.__TAURI_INTERNALS__.invoke('app_info').then(v => JSON.stringify(v), e => 'ERR ' + e.message)"
     );
-    if (!info.includes("1.0.0")) throw new Error(`app_info did not answer: ${info}`);
+    const { version } = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+    if (!info.includes(version)) throw new Error(`app_info did not answer: ${info}`);
   });
 
   await step("the dashboard action opens the PKCS#12 dialog", async () => {
@@ -1102,7 +1128,7 @@ async function run() {
   });
 
   await step("certificates: the inspector shows details, the source file and no false 'anchor not open'", async () => {
-    await click(`cert-inspect-${LEAF_CN}`);
+    await openCertRow(LEAF_CN);
     const dlg = await driver.wait(until.elementLocated(byTest("certificate-inspector")), 10000);
     const text = await dlg.getText();
     for (const want of [LEAF_CN, "leaf.pem", "SHA-256", `DNS:${LEAF_CN}`]) if (!text.includes(want)) throw new Error(`inspector lacks "${want}":\n${text}`);
@@ -1125,7 +1151,7 @@ async function run() {
       if (r.overflow > 0 || r.right > r.edge) throw new Error(`the table scrolls sideways by ${r.overflow}px; the row menu ends at ${r.right}, the table at ${r.edge}`);
       // About 720px: room for the type, lock and status icons.
       const names = await driver.executeScript(`return [...document.querySelectorAll('[data-testid="certificates-page"] thead th')].filter((th) => getComputedStyle(th).display !== "none").map((th) => th.textContent.trim())`);
-      for (const want of ["Type", "Lock status", "Expires", "Status"]) if (!names.includes(want)) throw new Error(`the ${want} column is hidden at the smallest window: ${names.join(", ")}`);
+      for (const want of ["Type", "Status", "Expires"]) if (!names.includes(want)) throw new Error(`the ${want} column is hidden at the smallest window: ${names.join(", ")}`);
     } finally {
       await restoreWindow();
     }
@@ -1229,7 +1255,7 @@ async function run() {
     await gone("cert-paste-dialog");
     await driver.wait(async () => (await countOf("pasted.e2e.test")) === 1, 10000, "not listed");
     // The list has no Source column; the inspector names where a certificate came from.
-    await click("cert-inspect-pasted.e2e.test");
+    await openCertRow("pasted.e2e.test");
     const insp = await driver.wait(until.elementLocated(byTest("certificate-inspector")), 10000);
     if (!(await insp.getText()).includes("Pasted")) throw new Error("the source of a pasted certificate is not shown");
     await keys(ESC);
@@ -1291,7 +1317,7 @@ async function run() {
     if (!heads) throw new Error("no table");
     const names = heads.map((h) => h.name);
     if (JSON.stringify(names) !== JSON.stringify(want)) throw new Error(`columns: ${JSON.stringify(names)}, want ${JSON.stringify(want)}`);
-    for (const h of heads.filter((h) => h.name === "Type" || h.name === "Lock status"))
+    for (const h of heads.filter((h) => h.name === "Type" || h.name === "Lock status" || (h.name === "Status" && scope.includes("certificates"))))
       if (h.text || !h.icon) throw new Error(`the ${h.name} header should be an icon alone, it shows "${h.text}"`);
   };
   const expectIconOnly = (cells, col, what) => {
@@ -1308,7 +1334,7 @@ async function run() {
     await openKeystore(COLS);
     await driver.wait(until.elementLocated(byTest("row-unlock-cols-key")), 10000);
     const ks = '[data-testid="keystore-detail"]';
-    await expectHeaders(ks, ["", "Type", "Lock status", "Alias", "Algorithm", "Expires", "Status", "Actions"]);
+    await expectHeaders(ks, ["", "Type", "Lock status", "Alias", "Algorithm", "Expires", "Validity", "Status", "Actions"]);
     const key = await cellsOf(ks, "cols-key");
     const anchor = await cellsOf(ks, "cols-anchor");
     for (const col of ["Type", "Lock status", "Status"]) {
@@ -1371,16 +1397,17 @@ async function run() {
     await click("nav-certificates");
     const page = '[data-testid="certificates-page"]';
     await driver.wait(async () => (await countOf(LEAF_CN)) === 1 && (await countOf(ROOT_CN)) === 1, 10000, "the e2e certificates are not listed");
-    await expectHeaders(page, ["Type", "Lock status", "Certificate", "Algorithm", "Expires", "Status", "Actions"]);
+    // Status sits where the lock was, as an icon; a certificate has no key, so no lock shows at all.
+    await expectHeaders(page, ["Type", "Status", "Certificate", "Algorithm", "Expires", "Validity", "Actions"]);
     const leaf = await cellsOf(page, LEAF_CN);
     const root = await cellsOf(page, ROOT_CN);
-    for (const col of ["Type", "Lock status", "Status"]) {
+    for (const col of ["Type", "Status"]) {
       expectIconOnly(leaf, col, "the leaf");
       expectIconOnly(root, col, "the root");
     }
-    if (root.Type.kind !== "ca" || leaf.Type.kind !== "end-entity") throw new Error(`kind icons: root ${root.Type.kind}, leaf ${leaf.Type.kind}`);
-    if (!root.Type.tip.startsWith("CA certificate")) throw new Error(`root type tooltip: ${root.Type.tip}`);
-    if (leaf["Lock status"].lock !== "no-key" || root["Lock status"].lock !== "no-key") throw new Error("a certificate shows a key lock");
+    if (root.Type.kind !== "root" || leaf.Type.kind !== "end-entity") throw new Error(`kind icons: root ${root.Type.kind}, leaf ${leaf.Type.kind}`);
+    if (!root.Type.tip.startsWith("Root certificate")) throw new Error(`root type tooltip: ${root.Type.tip}`);
+    if (await exists('[data-testid="certificates-page"] tbody [data-lock]')) throw new Error("a certificate without a key shows a lock");
     // The leaf is valid for 30 days: inside the critical window.
     if (leaf.Status.health !== "critical" || leaf.Status.tip !== "Expires soon") throw new Error(`leaf status: ${JSON.stringify(leaf.Status)}`);
     if (root.Status.health !== "healthy") throw new Error(`root status: ${JSON.stringify(root.Status)}`);
@@ -1415,22 +1442,36 @@ async function run() {
 
   await step("sidebar: collapsed, it expands from the bottom of the navigation", async () => {
     const asideWidth = () => driver.executeScript(`return Math.round(document.querySelector("aside").getBoundingClientRect().width)`);
+    const toggleAt = (id) => driver.executeScript(`const r = document.querySelector(arguments[0]).getBoundingClientRect(); return [r.left, r.top]`, `[data-testid="${id}"]`);
+    const before = await toggleAt("sidebar-collapse");
     await driver.findElement(By.css('aside button[aria-label="Collapse sidebar"]')).click();
+    // Measured at once, while the width is still animating, and again once it has settled.
+    const during = await toggleAt("sidebar-expand");
     await driver.wait(async () => (await asideWidth()) === 64, 5000, "the sidebar did not collapse");
-    const r = await driver.executeScript(`const aside = document.querySelector("aside");
-       const b = aside.querySelector('[aria-label="Expand sidebar"]');
-       const search = document.querySelector('[data-testid="open-palette"]').getBoundingClientRect();
-       const terminal = document.querySelector('[data-testid="header-terminal"]').getBoundingClientRect();
-       return { chevron: !!b?.querySelector('svg path[d="m9 18 6-6-6-6"]'),
-         bottom: b ? aside.getBoundingClientRect().bottom - b.getBoundingClientRect().bottom : null,
-         gap: terminal.left - search.right };`);
-    if (!r.chevron) throw new Error("the collapsed navigation has no expand chevron");
-    if (r.bottom < 0 || r.bottom > 24) throw new Error(`the chevron is not at the bottom of the navigation (${r.bottom}px)`);
-    if (r.gap < 0 || r.gap > 12) throw new Error(`the terminal is not beside search (${r.gap}px gap)`);
-    await shotSizes("25-sidebar-collapsed");
-    await click("sidebar-expand");
+    try {
+      const after = await toggleAt("sidebar-expand");
+      for (const [when, at] of [["while collapsing", during], ["once collapsed", after]]) {
+        if (Math.abs(at[0] - before[0]) > 0.5 || Math.abs(at[1] - before[1]) > 0.5) throw new Error(`the toggle moved ${when}: ${before} to ${at}`);
+      }
+      const r = await driver.executeScript(`const aside = document.querySelector("aside");
+         const b = aside.querySelector('[aria-label="Expand sidebar"]');
+         const search = document.querySelector('[data-testid="open-palette"]').getBoundingClientRect();
+         const terminal = document.querySelector('[data-testid="header-terminal"]').getBoundingClientRect();
+         const box = b?.getBoundingClientRect(), rail = aside.getBoundingClientRect();
+         return { icon: !!b?.querySelector("svg.lucide-panel-left-open"),
+           offCentre: box ? Math.abs((box.left + box.right) / 2 - (rail.left + rail.right) / 2) : null,
+           bottom: b ? aside.getBoundingClientRect().bottom - b.getBoundingClientRect().bottom : null,
+           gap: terminal.left - search.right };`);
+      if (!r.icon) throw new Error("the collapsed navigation has no expand control");
+      if (r.offCentre > 2) throw new Error(`the expand control is off the rail's centre line (${r.offCentre}px)`);
+      if (r.bottom < 0 || r.bottom > 24) throw new Error(`the expand control is not at the bottom of the navigation (${r.bottom}px)`);
+      if (r.gap < 0 || r.gap > 12) throw new Error(`the terminal is not beside search (${r.gap}px gap)`);
+      await shotSizes("25-sidebar-collapsed");
+    } finally {
+      await click("sidebar-expand");
+    }
     await driver.wait(async () => (await asideWidth()) === 240, 5000, "the sidebar did not expand");
-    if (await present("sidebar-expand")) throw new Error("the expand chevron stays visible while the sidebar is expanded");
+    if (await present("sidebar-expand")) throw new Error("the expand control stays visible while the sidebar is expanded");
   });
 
   await step("convert: form sections are unnumbered and aligned at both window sizes", async () => {
@@ -1472,6 +1513,8 @@ async function run() {
             return { matches: [...navIcon.classList].filter(c => c.startsWith('lucide-')).every(c => icon.classList.contains(c)),
               hidden: icon.getAttribute('aria-hidden'), chevron: !!document.querySelector('[data-testid="convert-back"] .lucide-chevron-left') };`, `[data-testid="nav-convert-${id}"]`);
           if (!heading.matches || heading.hidden !== "true" || !heading.chevron) throw new Error(`${id} has an incorrect heading or back icon: ${JSON.stringify(heading)}`);
+          const named = await driver.executeScript(`return document.querySelector('[data-testid="terminal-hint"]').firstElementChild.textContent.trim()`);
+          if (named !== "Terminal") throw new Error(`${id} terminal box is not named: ${named}`);
           const hint = await driver.executeScript(`const hint = document.querySelector('[data-testid="terminal-hint"]');
             const code = hint.querySelector('code'), button = hint.querySelector('button');
             const original = code.textContent, initialHeight = code.getBoundingClientRect().height;
@@ -1583,7 +1626,7 @@ async function run() {
     };
     // A leaf issued by a CA: two different CNs.
     await click("nav-certificates");
-    await click(`cert-inspect-${LEAF_CN}`);
+    await openCertRow(LEAF_CN);
     await expect("certificate-inspector", LEAF_CN, ROOT_CN);
     await shotSizes("33-certificate-cn-rows");
     await keys(ESC);
@@ -1755,6 +1798,675 @@ async function run() {
     if (!r.sideBySide) throw new Error("the two Terminal commands are not side by side, one per column");
     // The locked-keystores notice was removed from the dashboard.
     if (await present("sealed-banner")) throw new Error("the locked-keystores notice is back on the dashboard");
+  });
+
+  await step("certificates: a bundle's icon opens and closes its chain; the rest of the row opens the certificate", async () => {
+    const [top, issued] = ["Bundle Root", "bundle.leaf.test"];
+    sh("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", c("b-root.key"), "-out", c("b-root.pem"), "-days", "365", "-subj", `/CN=${top}`,
+      "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"]);
+    sh("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", c("b-leaf.key"), "-out", c("b-leaf.csr"), "-subj", `/CN=${issued}`]);
+    sh("openssl", ["x509", "-req", "-in", c("b-leaf.csr"), "-CA", c("b-root.pem"), "-CAkey", c("b-root.key"), "-CAcreateserial", "-out", c("b-leaf.pem"), "-days", "30"]);
+    fs.writeFileSync(c("b-chain.pem"), fs.readFileSync(c("b-leaf.pem"), "utf8") + fs.readFileSync(c("b-root.pem"), "utf8"));
+    await openFile(c("b-chain.pem"));
+    const toggle = By.css(`[data-testid="certificates-page"] tbody [data-testid="cert-expand-${issued}"]`);
+    await driver.wait(until.elementLocated(toggle), 10000);
+    if ((await countOf(top)) !== 0) throw new Error("the bundle does not start closed");
+    const count = await driver.executeScript(`return document.querySelector(arguments[0]).querySelector("[data-bundle-count]")?.textContent`, `[data-testid="cert-expand-${issued}"]`);
+    if (count !== "2") throw new Error(`bundle count: ${count}`);
+    /** The icon that is on screen: the Type column's, or the name cell's in a narrow table. */
+    const clickIcon = () => driver.executeScript(`[...document.querySelectorAll(arguments[0])].find((b) => b.getClientRects().length).click()`, `[data-testid="cert-expand-${issued}"]`);
+    await clickIcon();
+    await driver.wait(async () => (await countOf(top)) === 1, 5000, "the icon did not open the chain");
+    await shotSizes("33-certificate-bundle");
+    // Both rows of the bundle carry its background.
+    const tints = await driver.executeScript(`return [...document.querySelectorAll('[data-testid="certificates-page"] tbody tr')].filter((r) => [arguments[0], arguments[1]].includes(r.querySelector('[data-testid="entry-alias"]').textContent.trim())).map((r) => r.getAttribute("aria-selected") === "true" ? "selected" : r.className.includes("bg-bundle") ? "bundle" : "plain")`, issued, top);
+    if (tints.length !== 2 || tints.includes("plain") || !tints.includes("bundle")) throw new Error(`bundle background: ${JSON.stringify(tints)}`);
+    if (await present("certificate-inspector")) throw new Error("the icon also opened the certificate");
+    await clickIcon();
+    await driver.wait(async () => (await countOf(top)) === 0, 5000, "the icon did not close the chain");
+    await driver.executeScript(`[...document.querySelectorAll('[data-testid="certificates-page"] tbody [data-testid="entry-alias"]')].find((e) => e.textContent.trim() === ${JSON.stringify(issued)}).click()`);
+    await driver.wait(until.elementLocated(byTest("certificate-inspector")), 10000);
+    if ((await countOf(top)) !== 0) throw new Error("clicking the row opened the chain");
+    await keys(ESC);
+    await gone("certificate-inspector");
+  });
+
+  await step("workspaces: a folder becomes a workspace listing its keystores and certificates", async () => {
+    const folder = path.join(WORK, "folder-workspace");
+    fs.mkdirSync(path.join(folder, "nested"), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, "src-tauri/tests/fixtures/sample.bks"), path.join(folder, "sample.bks"));
+    fs.copyFileSync(path.join(ROOT, "src-tauri/tests/fixtures/bouncycastle/trustedCertData.cer"), path.join(folder, "nested", "trusted.cer"));
+    await click("nav-workspaces");
+    await driver.executeScript(`window.__xksStub.open.push(${JSON.stringify(folder)});`);
+    await click("workspace-folder");
+    await driver.wait(until.elementLocated(byTest("folder-file-sample.bks")), 15000);
+    await driver.wait(until.elementLocated(byTest("folder-file-trusted.cer")), 10000);
+    await driver.wait(async () => (await tableText()).includes("Certificate · trusted.cer"), 10000, "the folder's certificate did not join the workspace");
+    await shotSizes("25-folder-workspace");
+    await click("folder-open-sample.bks");
+    await driver.wait(until.elementLocated(byTest("open-password")), 15000);
+    await setField("open-password", "changeit");
+    await click("open-submit");
+    await gone("open-password-dialog", "sample.bks did not open");
+    await click("nav-workspaces");
+    await driver.wait(async () => ((t) => t.includes("server") && t.includes("aes") && t.split("sample.bks").length - 1 === 3)(await tableText()), 10000, "the keystore's entries did not join the folder workspace");
+    await waitText("Open · 3 entries");
+  });
+
+  // ---- Toolbox and issuance additions, each result checked with the reference tool where one applies ----
+  const T = path.join(WORK, "toolbox");
+  fs.mkdirSync(T, { recursive: true });
+  const tb = (f) => path.join(T, f);
+  const text = async (id) => (await (await driver.wait(until.elementLocated(byTest(id)), 20000)).getText());
+  const textIncludes = (id, needle) =>
+    driver.wait(async () => (await driver.executeScript(`return document.querySelector('[data-testid="' + arguments[0] + '"]')?.textContent ?? ""`, id)).includes(needle), 20000, `${id} never showed "${needle}"`);
+  const queueOpen = (file) => driver.executeScript(`window.__xksStub.open.push(${JSON.stringify(file)});`);
+  const queueSave = (file) => driver.executeScript(`window.__xksStub.save.push(${JSON.stringify(file)});`);
+  const selectOption = (id, label) =>
+    driver.executeScript(`const el = document.querySelector('[data-testid="' + arguments[0] + '"]');
+      const option = [...el.options].find((o) => o.textContent.includes(arguments[1]));
+      if (!option) throw new Error("no option " + arguments[1] + " in " + arguments[0]);
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, option.value);
+      el.dispatchEvent(new Event("change", { bubbles: true }));`, id, label);
+  const tool = async (id) => {
+    await click("nav-toolbox");
+    await click(`toolbox-tile-${id}`);
+  };
+  sh("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", tb("k.pem"), "-out", tb("c.pem"), "-days", "30", "-subj", "/CN=toolbox.e2e.test", "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "subjectAltName=DNS:toolbox.e2e.test"]);
+  sh("openssl", ["pkey", "-in", tb("k.pem"), "-pubout", "-out", tb("pub.pem")]);
+  sh("openssl", ["pkcs12", "-export", "-inkey", tb("k.pem"), "-in", tb("c.pem"), "-name", "toolbox", "-passout", "pass:toolpw1", "-out", tb("t.p12")]);
+
+  await step("toolbox: a key and its certificate match, another key does not", async () => {
+    await driver.actions().sendKeys("").perform();
+    await tool("match");
+    await setField("match-input-0", fs.readFileSync(tb("k.pem"), "utf8"));
+    await setField("match-input-1", fs.readFileSync(tb("c.pem"), "utf8"));
+    await click("match-run");
+    await textIncludes("match-verdict", "All files hold the same public key");
+    sh("openssl", ["genrsa", "-out", tb("other.pem"), "2048"]);
+    await setField("match-input-1", fs.readFileSync(tb("other.pem"), "utf8"));
+    await click("match-run");
+    await textIncludes("match-verdict", "No match");
+    await shot("toolbox-match");
+  });
+
+  await step("toolbox: the ASN.1 viewer shows a certificate and hides private values", async () => {
+    await tool("asn1");
+    await setField("asn1-input", fs.readFileSync(tb("c.pem"), "utf8"));
+    await click("asn1-run");
+    await textIncludes("asn1-tree", "Subject Alternative Name");
+    await setField("asn1-input", fs.readFileSync(tb("k.pem"), "utf8"));
+    await click("asn1-run");
+    await textIncludes("asn1-private", "hidden");
+    await click("asn1-reveal");
+    await textIncludes("asn1-private", "on screen");
+    await shot("toolbox-asn1");
+  });
+
+  await step("toolbox: the container report reads a PKCS#12 and the keystore page shows the same", async () => {
+    await tool("container");
+    await queueOpen(tb("t.p12"));
+    await click("container-file");
+    await setField("container-password", "toolpw1");
+    await click("container-run");
+    await textIncludes("container-report", "PBES2");
+    await textIncludes("container-report", "Private key 'toolbox'");
+    await shot("toolbox-container");
+    await click("nav-keystores");
+    await queueOpen(tb("t.p12"));
+    await click("header-open");
+    await setField("open-password", "toolpw1");
+    await click("open-submit");
+    await gone("open-password-dialog", "t.p12 did not open");
+    await click("ks-more");
+    await click("ks-container");
+    await textIncludes("ks-container-dialog", "HMAC with SHA-256");
+    await keys(ESC);
+    await gone("ks-container-dialog");
+  });
+
+  await step("toolbox: certificate checks run on a pasted certificate and are labelled as selected checks", async () => {
+    await tool("lint");
+    await setField("lint-input", fs.readFileSync(tb("c.pem"), "utf8"));
+    await selectOption("lint-profile", "Public Web PKI");
+    await click("lint-run");
+    await textIncludes("lint-report", "Selected checks");
+    await textIncludes("lint-report", "No certificate policies");
+    await shot("toolbox-lint");
+  });
+
+  await step("toolbox: a jarsigner signature verifies, and an added file is reported unsigned", async () => {
+    fs.writeFileSync(tb("a.txt"), "signed");
+    sh("jar", ["--create", "--file", tb("app.jar"), "-C", T, "a.txt"]);
+    sh("keytool", ["-genkeypair", "-alias", "js", "-keyalg", "EC", "-groupname", "secp256r1", "-dname", "CN=jar.e2e.test", "-keystore", tb("js.p12"), "-storetype", "PKCS12", "-storepass", "jarpw12"]);
+    sh("jarsigner", ["-keystore", tb("js.p12"), "-storepass", "jarpw12", tb("app.jar"), "js"]);
+    await tool("jar");
+    await queueOpen(tb("app.jar"));
+    await click("jarverify-file");
+    await click("jarverify-run");
+    await textIncludes("jarverify-verdict", "Verified");
+    await textIncludes("jarverify-signer", "jar.e2e.test");
+    await shot("toolbox-jar");
+    fs.writeFileSync(tb("b.txt"), "added later");
+    sh("jar", ["--update", "--file", tb("app.jar"), "-C", T, "b.txt"]);
+    await click("jarverify-run");
+    await textIncludes("jarverify-unsigned", "b.txt");
+  });
+
+  await step("toolbox: a token signed by openssl verifies with the pasted public key", async () => {
+    sh("openssl", ["genrsa", "-out", tb("jwt.key"), "2048"]);
+    sh("openssl", ["pkey", "-in", tb("jwt.key"), "-pubout", "-out", tb("jwt.pub")]);
+    const part = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+    const input = `${part({ alg: "PS256" })}.${part({ sub: "e2e", exp: Math.floor(Date.now() / 1000) + 600 })}`;
+    fs.writeFileSync(tb("jwt.input"), input);
+    sh("openssl", ["dgst", "-sha256", "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest", "-sign", tb("jwt.key"), "-out", tb("jwt.sig"), tb("jwt.input")]);
+    await tool("jwt");
+    await setField("jwtkey-token", `${input}.${fs.readFileSync(tb("jwt.sig")).toString("base64url")}`);
+    await setField("jwtkey-key", fs.readFileSync(tb("jwt.pub"), "utf8"));
+    await textIncludes("jwtkey-verdict", "Valid PS256 signature");
+    await textIncludes("jwtkey-format", "Valid JWT");
+    await shot("toolbox-jwt");
+    // The coloured text lies under the textarea: any difference in how they set type shows as a
+    // caret and selection that miss the letters.
+    const drift = await driver.executeScript(`const area = document.querySelector('[data-testid="jwtkey-token"]'), under = area.previousElementSibling;
+      const [a, b] = [getComputedStyle(area), getComputedStyle(under)];
+      const differs = ["fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "paddingTop", "paddingLeft", "paddingRight", "whiteSpace", "wordBreak", "tabSize"].filter((p) => a[p] !== b[p]).map((p) => p + ": " + a[p] + " / " + b[p]);
+      if (area.clientWidth !== under.clientWidth) differs.push("width " + area.clientWidth + " / " + under.clientWidth);
+      if (area.scrollHeight > area.clientHeight + 1) differs.push("the textarea scrolls on its own");
+      return differs.join("; ");`);
+    if (drift) throw new Error(`the token highlight is out of line: ${drift}`);
+    await click("jwtkey-payload-view-claims");
+    await textIncludes("jwtkey-payload-claims", "Expires");
+  });
+
+  await step("toolbox: the JWT encoder signs as you type, and the decoder verifies the result", async () => {
+    await click("jwtkey-to-encoder");
+    await setField("jwtenc-key", fs.readFileSync(tb("jwt.key"), "utf8"));
+    await setField("jwtenc-payload", '{"sub":"edited"}');
+    await driver.wait(until.elementLocated(byTest("jwtenc-output")), 20000);
+    await shot("toolbox-jwt-encoder");
+    await click("jwtenc-to-decoder");
+    await textIncludes("jwtkey-payload", "edited");
+    await textIncludes("jwtkey-verdict", "Valid PS256 signature");
+    for (const [algorithm, verdict] of [["HS256", "Valid HS256 signature by the shared secret"], ["ES256", "Valid ES256 signature"]]) {
+      await selectOption("jwt-example-algorithm", algorithm);
+      await click("jwt-example");
+      await textIncludes("jwtkey-verdict", verdict);
+    }
+    await click("toolbox-back");
+    await driver.wait(until.elementLocated(byTest("toolbox-dashboard")), 5000, "no dashboard after going back");
+    await shot("toolbox-dashboard");
+  });
+
+  await step("toolbox: checksum a file, sign it for openssl, and verify the signature", async () => {
+    const data = tb("data.bin");
+    fs.writeFileSync(data, "release artefact\n".repeat(1000));
+    const digest = sh("openssl", ["dgst", "-sha256", "-r", data]).split(" ")[0];
+    await tool("files");
+    await queueOpen(data);
+    await click("files-input");
+    await click("files-hash-run");
+    await textIncludes("files-sha256", digest);
+    await setField("files-expected", digest.toUpperCase());
+    await textIncludes("files-compare", "Matches the SHA-256");
+    await click("files-mode-sign");
+    await selectOption("files-signer", "toolbox");
+    if (await present("files-signer-unlock")) {
+      await click("files-signer-unlock");
+      await setField("unlock-key-password", "toolpw1");
+      await click("unlock-key-submit");
+      await gone("unlock-key-dialog");
+    }
+    await queueSave(tb("data.sig"));
+    await click("files-sign-run");
+    await textIncludes("files-signed", "File signed");
+    sh("openssl", ["dgst", "-sha256", "-verify", tb("pub.pem"), "-signature", tb("data.sig"), data]);
+    await shot("toolbox-files");
+    await click("files-mode-verify");
+    await queueOpen(tb("data.sig"));
+    await click("files-signature-file");
+    await setField("files-key", fs.readFileSync(tb("pub.pem"), "utf8"));
+    await click("files-verify-run");
+    await textIncludes("files-verdict", "Valid SHA256withECDSA signature");
+  });
+
+  await step("examine: an OpenSSH certificate is decoded as ssh-keygen lists it", async () => {
+    sh("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", tb("ca")]);
+    sh("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", tb("user")]);
+    sh("ssh-keygen", ["-q", "-s", tb("ca"), "-I", "e2e-user", "-n", "alice", "-V", "+1d", tb("user.pub")]);
+    await click("nav-examine");
+    await queueOpen(tb("user-cert.pub"));
+    await click("header-open");
+    await textIncludes("ssh-certificate", "alice");
+    await textIncludes("ssh-certificate", "CA signature verifies");
+    await shot("examine-ssh-certificate");
+  });
+
+  await step("certificates: signed certificate timestamps are decoded in the inspector", async () => {
+    // One v1 SCT: log id, time, no extensions, ecdsa-with-SHA256, a placeholder signature.
+    const v = (b) => Buffer.concat([Buffer.from([b.length >> 8, b.length & 255]), b]);
+    const when = Buffer.alloc(8);
+    when.writeBigUInt64BE(1700000000123n);
+    const sct = Buffer.concat([Buffer.from([0]), Buffer.alloc(32, 7), when, Buffer.from([0, 0, 4, 3]), v(Buffer.alloc(70, 9))]);
+    const list = v(v(sct));
+    const der = Buffer.concat([Buffer.from([0x04, list.length]), list]).toString("hex");
+    sh("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", tb("sct.key"), "-out", tb("sct.pem"), "-days", "30", "-subj", "/CN=sct.e2e.test", "-addext", `1.3.6.1.4.1.11129.2.4.2=DER:${der}`]);
+    await openFile(tb("sct.pem"));
+    await driver.wait(async () => (await countOf("sct.e2e.test")) === 1, 15000, "the certificate was not listed");
+    await openCertRow("sct.e2e.test");
+    await driver.wait(until.elementLocated(byTest("certificate-inspector")), 10000);
+    await click("cert-lint-run");
+    await textIncludes("lint-report", "Selected checks");
+    await driver.executeScript(`const t = [...document.querySelectorAll('[data-testid="certificate-inspector"] [role="tab"]')].find((b) => b.textContent.includes("Extensions")); t?.click();`);
+    await textIncludes("sct-list", "2023-11-14 22:13:20.123 UTC");
+    await shot("certificate-scts");
+    await keys(ESC);
+    await gone("certificate-inspector");
+  });
+
+  await step("issue: a constrained CA from a template carries the extensions openssl reads", async () => {
+    await click("nav-keystores");
+    await click("ks-add-entry");
+    await click("add-ca");
+    await setField("kp-alias", "constrained-ca");
+    await setField("kp-cn", "Constrained E2E CA");
+    await click("ext-toggle");
+    await setField("ext-permitted", "DNS:corp.example\nIP:10.0.0.0/8");
+    await setField("ext-policies", "1.3.6.1.4.1.99999.1");
+    await click("ext-custom-add");
+    await setField("ext-custom-oid-0", "1.3.6.1.4.1.99999.2");
+    await setField("ext-custom-der-0", "0c 02 68 69");
+    await click("template-save");
+    await setField("template-name", "Constrained CA");
+    await click("template-name-ok");
+    await setField("ext-permitted", "");
+    await selectOption("template-select", "Constrained CA");
+    await driver.wait(async () => (await driver.executeScript(`return document.querySelector('[data-testid="ext-permitted"]').value`)).includes("corp.example"), 5000, "the template did not fill the form");
+    await shot("issue-template-and-extensions");
+    await click("template-manage");
+    await queueSave(tb("templates.json"));
+    await click("templates-export");
+    await driver.wait(async () => fs.existsSync(tb("templates.json")), 10000, "the templates were not exported");
+    if (JSON.parse(fs.readFileSync(tb("templates.json"), "utf8")).templates[0].name !== "Constrained CA") throw new Error("unexpected export");
+    await queueOpen(tb("c.pem"));
+    await click("templates-from-certificate");
+    await textIncludes("templates-list", "toolbox.e2e.test");
+    await shot("templates-manage");
+    await keys(ESC);
+    await gone("templates-dialog");
+    await click("generate-keypair-submit");
+    await gone("generate-keypair-dialog", "the CA was not generated");
+    await click("nav-keystores");
+    await click("ks-save");
+    await sleep(1500);
+    const dump = sh("openssl", ["pkcs12", "-in", tb("t.p12"), "-passin", "pass:toolpw1", "-nokeys"]);
+    const pems = dump.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+    const found = pems.some((pem, i) => {
+      fs.writeFileSync(tb(`issued-${i}.pem`), pem);
+      const out = sh("openssl", ["x509", "-in", tb(`issued-${i}.pem`), "-noout", "-text"]);
+      return out.includes("Name Constraints: critical") && out.includes("DNS:corp.example") && out.includes("1.3.6.1.4.1.99999.2");
+    });
+    if (!found) throw new Error("the saved keystore holds no certificate with the constraints");
+  });
+
+  // ------------------------------------------------------------------ TLS and server tools
+  const net_ = (f) => path.join(WORK, `net-${f}`);
+  sh("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", net_("ca.key"), "-out", net_("ca.pem"), "-days", "20", "-subj", "/CN=E2E TLS Root"]);
+  fs.writeFileSync(net_("leaf.ext"), "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n");
+  sh("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", net_("leaf.key"), "-out", net_("leaf.csr"), "-subj", "/CN=localhost"]);
+  sh("openssl", ["x509", "-req", "-in", net_("leaf.csr"), "-CA", net_("ca.pem"), "-CAkey", net_("ca.key"), "-CAcreateserial", "-days", "10", "-extfile", net_("leaf.ext"), "-out", net_("leaf.pem")]);
+  const tlsContext = tls.createSecureContext({ key: fs.readFileSync(net_("leaf.key")), cert: fs.readFileSync(net_("leaf.pem")) });
+  // An SMTP server that only knows how to start TLS, asking for (and not requiring) a client certificate.
+  const smtpCommands = [];
+  const smtp = net.createServer((sock) => {
+    let buffered = "";
+    sock.on("error", () => {});
+    sock.write("220 stub ESMTP\r\n");
+    const onData = (d) => {
+      buffered += d.toString();
+      let at;
+      while ((at = buffered.indexOf("\n")) >= 0) {
+        const line = buffered.slice(0, at).trim();
+        buffered = buffered.slice(at + 1);
+        smtpCommands.push(line);
+        if (line.startsWith("EHLO")) sock.write("250-stub\r\n250 STARTTLS\r\n");
+        else if (line === "STARTTLS") {
+          sock.off("data", onData);
+          sock.write("220 go ahead\r\n", () => {
+            const secure = new tls.TLSSocket(sock, { isServer: true, secureContext: tlsContext, requestCert: true, rejectUnauthorized: false });
+            secure.on("error", () => {});
+          });
+        }
+      }
+    };
+    sock.on("data", onData);
+  });
+  await new Promise((r) => smtp.listen(0, "127.0.0.1", r));
+
+  const examine = async (name) => {
+    await click("nav-examine");
+    const found = await driver.executeScript(`const t = [...document.querySelectorAll('[role="tab"]')].find((t) => t.innerText.trim() === arguments[0]); t?.click(); return !!t;`, name);
+    if (!found) throw new Error(`Examine has no ${name} mode`);
+  };
+  const choose = async (id, value) => {
+    const el = await driver.wait(until.elementLocated(byTest(id)), 10000);
+    await driver.executeScript(`const el = arguments[0]; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, arguments[1]); el.dispatchEvent(new Event("change", { bubbles: true }));`, el, value);
+  };
+
+  await step("tls: STARTTLS inspection with a chosen private root", async () => {
+    await examine("TLS server");
+    await choose("tls-starttls", "smtp");
+    await setField("tls-host", "127.0.0.1");
+    await setField("tls-port", String(smtp.address().port));
+    await click("tls-options-toggle");
+    await setField("tls-anchors", fs.readFileSync(net_("ca.pem"), "utf8"));
+    await setField("tls-sni", "localhost");
+    await click("tls-run");
+    await textIncludes("tls-result", "only the 1 anchor you chose");
+    await textIncludes("tls-result", "Chain is trusted");
+    await textIncludes("tls-client-auth", "None was sent");
+    await textIncludes("tls-ocsp", "Not sent");
+    await textIncludes("tls-transcript", "STARTTLS exchange");
+    if (smtpCommands.join("|") !== "EHLO client.invalid|STARTTLS") throw new Error(`unexpected commands: ${smtpCommands.join("|")}`);
+    await click("tls-resolve");
+    await driver.wait(until.elementLocated(byTest("tls-address-select")), 5000);
+    await shot("tls-starttls");
+  });
+
+  await step("endpoints: a saved list is checked on request and exported as CSV", async () => {
+    await examine("Endpoints");
+    await setField("endpoint-input", `127.0.0.1:${smtp.address().port} smtp\n127.0.0.1:${CLOSED_PORT}\nnot a host line here`);
+    await click("endpoint-add");
+    await textIncludes("endpoint-problems", "STARTTLS protocol");
+    await textIncludes("endpoint-summary", "2 saved");
+    await click("endpoint-anchors-toggle");
+    await setField("endpoint-anchors", fs.readFileSync(net_("ca.pem"), "utf8"));
+    await click("endpoint-check-all");
+    await textIncludes("endpoint-summary", "2 checked");
+    await textIncludes("endpoint-table", "Trusted");
+    await textIncludes("endpoint-table", "Name matches");
+    await textIncludes("endpoint-table", "cannot connect");
+    await driver.executeScript("window.__xksStub.save.push(arguments[0])", net_("report.csv"));
+    await click("endpoint-csv");
+    await driver.wait(async () => fs.existsSync(net_("report.csv")), 10000, "no CSV written");
+    const csv = fs.readFileSync(net_("report.csv"), "utf8");
+    const end = sh("openssl", ["x509", "-in", net_("leaf.pem"), "-noout", "-enddate", "-dateopt", "iso_8601"]).split("=")[1].split(" ")[0];
+    if (!csv.includes(`"smtp","${end}`) || !csv.includes('"yes","yes"')) throw new Error(`unexpected CSV:\n${csv}`);
+    await shot("endpoints");
+    // The list survives leaving the page, and a row can be removed.
+    await click("nav-home");
+    await examine("Endpoints");
+    await textIncludes("endpoint-summary", "2 checked");
+    await click("endpoint-remove");
+    await textIncludes("endpoint-summary", "1 checked");
+  });
+
+  await step("tls scan: accepted versions and suites of a local openssl server, graded", async () => {
+    const port = await new Promise((r) => {
+      const s = net.createServer();
+      s.listen(0, "127.0.0.1", () => {
+        const p = s.address().port;
+        s.close(() => r(p));
+      });
+    });
+    const server = spawn("openssl", ["s_server", "-accept", `127.0.0.1:${port}`, "-cert", net_("leaf.pem"), "-key", net_("leaf.key"), "-min_protocol", "TLSv1.2", "-cipher", "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-SHA", "-www"], { stdio: ["pipe", "pipe", "ignore"] });
+    try {
+      await new Promise((resolve, reject) => {
+        server.stdout.on("data", (d) => d.toString().includes("ACCEPT") && resolve());
+        setTimeout(() => reject(new Error("s_server did not start")), 10000);
+      });
+      server.stdout.on("data", () => {});
+      await examine("TLS scan");
+      await setField("scan-host", "127.0.0.1");
+      await setField("scan-port", String(port));
+      await choose("scan-delay", "100");
+      if (await driver.findElement(byTest("scan-run")).isEnabled()) throw new Error("a scan can start without consent");
+      await click("scan-allowed");
+      await click("scan-run");
+      await driver.wait(until.elementLocated(byTest("scan-assessment")), 60000, "no assessment");
+      await textIncludes("scan-grade", "B");
+      for (const [id, want] of [["ssl3", "not-supported"], ["tls1.0", "not-supported"], ["tls1.2", "supported"], ["tls1.3", "supported"]]) {
+        const got = await driver.findElement(byTest(`scan-version-${id}`)).getAttribute("data-status");
+        if (got !== want) throw new Error(`${id}: ${got}, expected ${want}`);
+      }
+      await textIncludes("scan-assessment", "CBC suites with SHA-1");
+      await shot("tls-scan");
+    } finally {
+      server.kill();
+    }
+  });
+
+  await step("chain repair: a missing intermediate is fetched only after confirming", async () => {
+    const hits = [];
+    const web = http.createServer((req, res) => {
+      hits.push(req.url);
+      res.writeHead(200).end(fs.readFileSync(net_("int.pem")));
+    });
+    await new Promise((r) => web.listen(0, "127.0.0.1", r));
+    try {
+      const make = (name, subject, issuer, ext) => {
+        fs.writeFileSync(net_(`${name}.ext`), ext);
+        sh("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", net_(`${name}.key`), "-out", net_(`${name}.csr`), "-subj", subject]);
+        sh("openssl", ["x509", "-req", "-in", net_(`${name}.csr`), "-CA", net_(`${issuer}.pem`), "-CAkey", net_(`${issuer}.key`), "-CAcreateserial", "-days", "5", "-extfile", net_(`${name}.ext`), "-out", net_(`${name}.pem`)]);
+      };
+      make("int", "/CN=E2E Intermediate", "ca", "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n");
+      make("short", "/CN=short.test", "int", `basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost\nauthorityInfoAccess=caIssuers;URI:http://127.0.0.1:${web.address().port}/int.crt\n`);
+      const s = tls.createServer({ key: fs.readFileSync(net_("short.key")), cert: fs.readFileSync(net_("short.pem")) }, (sock) => sock.end());
+      await new Promise((r) => s.listen(0, "127.0.0.1", r));
+      await examine("TLS server");
+      await choose("tls-starttls", "");
+      await setField("tls-host", "127.0.0.1");
+      await setField("tls-port", String(s.address().port));
+      await click("tls-run");
+      await textIncludes("tls-result", "Not trusted");
+      await click("aia-open");
+      await textIncludes("aia-panel", "/int.crt");
+      if (hits.length) throw new Error("something was fetched before confirming");
+      await click("aia-fetch");
+      await textIncludes("aia-result", "private network or this computer");
+      if (hits.length) throw new Error("a refused address was contacted");
+      await click("aia-private");
+      await click("aia-fetch");
+      await textIncludes("aia-result", "E2E Intermediate signed it");
+      if (hits.length !== 1) throw new Error(`fetched ${hits.length} times`);
+      await driver.executeScript("window.__xksStub.save.push(arguments[0])", net_("repaired.pem"));
+      await click("aia-save");
+      await driver.wait(async () => fs.existsSync(net_("repaired.pem")), 10000, "no chain written");
+      sh("openssl", ["verify", "-CAfile", net_("ca.pem"), "-untrusted", net_("repaired.pem"), net_("short.pem")]);
+      await shot("chain-repair");
+      s.close();
+    } finally {
+      web.close();
+    }
+  });
+
+  await step("ct search: off until allowed, then lists a recorded crt.sh reply", async () => {
+    await examine("CT search");
+    await setField("ct-domain", "example.com");
+    if (await driver.findElement(byTest("ct-run")).isEnabled()) throw new Error("a search can run without permission");
+    if (ctRequests.length) throw new Error("crt.sh was asked before permission");
+    await click("ct-allow");
+    await click("ct-run");
+    await textIncludes("ct-result", "*.example.com");
+    await textIncludes("ct-summary", "8 certificates");
+    if (ctRequests.join() !== "/?q=example.com&output=json&exclude=expired") throw new Error(`unexpected requests: ${ctRequests.join()}`);
+    await shot("ct-search");
+  });
+
+  await step("toolbox: TLSA records match openssl, and CAA lines are built", async () => {
+    await tool("dns");
+    await setField("dns-tlsa-input", fs.readFileSync(net_("leaf.pem"), "utf8"));
+    await setField("dns-tlsa-host", "www.example.com");
+    await click("dns-tlsa-run");
+    sh("openssl", ["x509", "-in", net_("leaf.pem"), "-noout", "-pubkey", "-out", net_("pub.pem")]);
+    sh("openssl", ["pkey", "-pubin", "-in", net_("pub.pem"), "-outform", "DER", "-out", net_("spki.der")]);
+    const digest = sh("openssl", ["dgst", "-sha256", "-r", net_("spki.der")]).split(" ")[0];
+    await textIncludes("dns-tlsa-result", `_443._tcp.www.example.com. IN TLSA 3 1 1 ${digest}`);
+    await setField("dns-caa-domain", "example.com");
+    await setField("dns-caa-value-0", "ca.example.net");
+    await click("dns-caa-run");
+    await textIncludes("dns-caa-result", 'example.com. IN CAA 0 issue "ca.example.net"');
+    await shot("toolbox-dns");
+  });
+
+  await step("ppk: a key converts to an encrypted PuTTY file and back to the same key", async () => {
+    const ppk = path.join(WORK, "conv.ppk");
+    const back = path.join(WORK, "conv-from-ppk.key");
+    await click("nav-convert-private_key");
+    await setField("convert-input", fs.readFileSync(path.join(WORK, "ui-key.pem"), "utf8"));
+    await click("convert-target-ppk");
+    await setField("convert-out-password", "ppk-pass-1");
+    await setField("convert-out-password-confirm", "ppk-pass-1");
+    await driver.executeScript("window.__xksStub.save.push(arguments[0])", ppk);
+    await click("convert-save");
+    await driver.wait(async () => fs.existsSync(ppk), 20000, "the .ppk was never written");
+    if (!fs.readFileSync(ppk, "utf8").startsWith("PuTTY-User-Key-File-3: ssh-rsa\nEncryption: aes256-cbc\n")) throw new Error("not an encrypted version 3 file");
+    await setField("convert-input", fs.readFileSync(ppk, "utf8"));
+    await setField("convert-input-password", "ppk-pass-1");
+    await click("convert-target-pkcs8_pem");
+    await driver.executeScript("window.__xksStub.save.push(arguments[0])", back);
+    await click("convert-save");
+    await driver.wait(async () => fs.existsSync(back), 20000, "the key was never written back");
+    const a = sh("openssl", ["pkey", "-in", back, "-pubout"]);
+    const b = sh("openssl", ["pkey", "-in", path.join(WORK, "ui-key.pem"), "-pubout"]);
+    if (a !== b) throw new Error("a different key came back");
+    await shot("convert-ppk");
+  });
+
+  await step("issue: an RSA-PSS CA and a DSA key are generated and openssl reads them", async () => {
+    await click("nav-keystores");
+    for (const [alias, key, signature] of [["pss-ca", "RSA:2048", "SHA256-PSS"], ["dsa-key", "DSA:2048", null]]) {
+      await click("ks-add-entry");
+      await click("add-ca");
+      await setField("kp-alias", alias);
+      await setField("kp-cn", `${alias}.e2e.test`);
+      await choose("kp-key", key);
+      if (signature) await choose("kp-signature", signature);
+      // The CA of the previous step may be preselected: these are self-signed.
+      await choose("kp-signer", "");
+      await click("generate-keypair-submit");
+      await gone("generate-keypair-dialog", `${alias} was not generated`);
+    }
+    await click("ks-save");
+    await sleep(1500);
+    const dump = sh("openssl", ["pkcs12", "-in", tb("t.p12"), "-passin", "pass:toolpw1", "-nokeys"]);
+    const texts = (dump.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? []).map((pem, i) => {
+      fs.writeFileSync(tb(`alg-${i}.pem`), pem);
+      return sh("openssl", ["x509", "-in", tb(`alg-${i}.pem`), "-noout", "-text"]);
+    });
+    if (!texts.some((t) => t.includes("pss-ca.e2e.test") && t.includes("rsassaPss") && t.includes("Salt Length: 0x20"))) throw new Error("no RSA-PSS certificate in the saved keystore");
+    if (!texts.some((t) => t.includes("dsa-key.e2e.test") && t.includes("dsa_with_SHA256"))) throw new Error("no DSA certificate in the saved keystore");
+  });
+
+  await step("cms encryption: openssl decrypts the message, and so does a keystore key", async () => {
+    sh("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", tb("rcpt.key"), "-out", tb("rcpt.pem"), "-days", "5", "-subj", "/CN=CMS Recipient"]);
+    await click("nav-ca_signing");
+    await click("signing-tab-encrypt");
+    await setField("cmsenc-input", "for your eyes only");
+    await queueOpen(tb("rcpt.pem"));
+    await click("cmsenc-add-file");
+    await driver.executeScript(`const el = document.querySelector('[data-testid="cmsenc-add-entry"]'); const o = [...el.options].find((o) => o.text.startsWith("pss-ca")); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, o.value); el.dispatchEvent(new Event("change", { bubbles: true }));`);
+    await queueSave(tb("msg.pem"));
+    await click("cmsenc-run");
+    await textIncludes("cmsenc-result", "2 recipient(s)");
+    await shot("cms-encrypt");
+    const plain = sh("openssl", ["cms", "-decrypt", "-inform", "PEM", "-in", tb("msg.pem"), "-recip", tb("rcpt.pem"), "-inkey", tb("rcpt.key")]);
+    if (!plain.includes("for your eyes only")) throw new Error(`openssl got: ${plain}`);
+    await click("cmsenc-mode-decrypt");
+    await setField("cmsenc-input", fs.readFileSync(tb("msg.pem"), "utf8"));
+    await click("cmsenc-inspect");
+    await textIncludes("cmsenc-info", "AES-256-CBC");
+    await driver.executeScript(`const el = document.querySelector('[data-testid="cmsenc-key"]'); const o = [...el.options].find((o) => o.text.startsWith("pss-ca")); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, o.value); el.dispatchEvent(new Event("change", { bubbles: true }));`);
+    await queueSave(tb("msg.out"));
+    await click("cmsenc-decrypt");
+    await textIncludes("cmsenc-decrypted", "Decrypted");
+    if (fs.readFileSync(tb("msg.out"), "utf8") !== "for your eyes only") throw new Error("unexpected plaintext");
+  });
+
+  await step("weak keys: a Fermat-factorable certificate is reported by the certificate checks", async () => {
+    await tool("lint");
+    await setField("lint-input", fs.readFileSync(path.join(ROOT, "src-tauri/tests/fixtures/weakkeys/badkeys-rsa-fermat.crt"), "utf8"));
+    await click("lint-run");
+    await textIncludes("lint-report", "RSA primes are too close");
+    await shot("weak-key-lint");
+  });
+
+  await step("parity: a CA is cross-signed, a password is stored for keytool, and text output matches openssl", async () => {
+    await click("nav-ca_signing");
+    await click("signing-tab-reissue");
+    sh("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", tb("old.key"), "-out", tb("old.pem"), "-days", "3", "-subj", "/CN=Cross Me", "-addext", "basicConstraints=critical,CA:TRUE"]);
+    await driver.executeScript(`const el = document.querySelector('[data-testid="reissue-ca"]'); const o = [...el.options].find((o) => o.text.startsWith("pss-ca")); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, o.value); el.dispatchEvent(new Event("change", { bubbles: true }));`);
+    await setField("reissue-input", fs.readFileSync(tb("old.pem"), "utf8"));
+    await click("reissue-submit");
+    await textIncludes("reissue-result", "Cross Me");
+    await queueSave(tb("cross.pem"));
+    await click("reissue-save");
+    await driver.wait(async () => fs.existsSync(tb("cross.pem")), 10000, "the cross certificate was not saved");
+    const issuer = sh("openssl", ["x509", "-in", tb("cross.pem"), "-noout", "-issuer", "-subject"]);
+    if (!issuer.includes("pss-ca.e2e.test") || !issuer.includes("Cross Me")) throw new Error(issuer);
+    await shot("reissue");
+    await click("nav-keystores");
+    await click("ks-add-entry");
+    await click("add-secret");
+    await setField("sk-alias", "stored-pw");
+    await choose("sk-algorithm", "PBEWithMD5AndDES");
+    await setField("sk-password", "S3cr3t for keytool");
+    await setField("sk-password-confirm", "S3cr3t for keytool");
+    await click("secret-key-submit");
+    await gone("secret-key-dialog", "the password was not stored");
+    await click("ks-save");
+    await sleep(1500);
+    const listed = sh("keytool", ["-list", "-keystore", tb("t.p12"), "-storetype", "PKCS12", "-storepass", "toolpw1"]);
+    if (!/stored-pw.*SecretKeyEntry/.test(listed)) throw new Error(listed);
+    await click("nav-convert-certificate");
+    await setField("convert-input", fs.readFileSync(tb("old.pem"), "utf8"));
+    await click("convert-target-text");
+    await click("convert-preview");
+    await textIncludes("convert-output", "Public Key Algorithm: id-ecPublicKey");
+  });
+
+  await step("system stores: the keychain roots are listed and searchable", async () => {
+    if (process.platform !== "darwin") return;
+    await tool("stores");
+    await choose("stores-select", "macos-system-roots");
+    await click("stores-open");
+    await textIncludes("stores-count", "certificates");
+    await setField("stores-filter", "Apple Root CA");
+    await driver.executeScript(`document.querySelector('[data-testid="stores-row"]').click()`);
+    await textIncludes("stores-detail", "Apple Root CA");
+    await queueSave(tb("roots.pem"));
+    await click("stores-save-one");
+    await driver.wait(async () => fs.existsSync(tb("roots.pem")), 10000, "nothing was saved");
+    sh("openssl", ["x509", "-in", tb("roots.pem"), "-noout"]);
+    await shot("system-stores");
+  });
+
+  await step("app signatures: an APK and a signed Windows program are verified, a stripped one refused", async () => {
+    await tool("apps");
+    const fixtures = path.join(ROOT, "src-tauri/tests/fixtures");
+    for (const [file, verdict] of [["apk/golden-aligned-v1v2v3-lineage-out.apk", "Verified"], ["apk/v2-stripped.apk", "Verification failed"], ["pe/tiny64.signed.efi", "Intact, certificate expired"], ["pe/tiny64.efi", "Unsigned"]]) {
+      await queueOpen(path.join(fixtures, file));
+      await click("appsig-file");
+      await click("appsig-run");
+      await textIncludes("appsig-verdict", verdict);
+    }
+    await shot("app-signature");
+  });
+
+  await step("post-quantum: an ML-DSA certificate made by openssl is identified and checked", async () => {
+    sh("openssl", ["req", "-x509", "-newkey", "ML-DSA-44", "-nodes", "-keyout", tb("pq.key"), "-out", tb("pq.pem"), "-days", "5", "-subj", "/CN=PQ E2E"]);
+    await examine("Decode");
+    await setField("decode-input", fs.readFileSync(tb("pq.pem"), "utf8"));
+    await click("decode-run");
+    await textIncludes("cert-pqc", "experimental");
+    await shot("post-quantum");
+  });
+
+  await step("toolbox: the command palette opens a tool", async () => {
+    await driver.actions().keyDown(Key.CONTROL).sendKeys("k").keyUp(Key.CONTROL).perform();
+    await setField("palette-input", "Toolbox: ASN.1");
+    await driver.findElement(byTest("palette-input")).sendKeys(Key.ENTER);
+    await driver.wait(until.elementLocated(byTest("asn1-run")), 5000, "the palette did not open the viewer");
   });
 }
 

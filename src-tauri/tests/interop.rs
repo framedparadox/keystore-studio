@@ -2,7 +2,7 @@
 //! `jarsigner` and `openssl`. Each test is skipped (with a message) if the tool is missing.
 
 use keystore_studio_lib::model::*;
-use keystore_studio_lib::{cms, dh, entry, export, jar, jwt, keystore, ops, tls};
+use keystore_studio_lib::{asn1, cms, container, dh, entry, export, filesign, jar, jarverify, jwt, keystore, lint, matcher, ops, sshcert, templates, tls, x509};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -61,6 +61,7 @@ fn kp_input(alias: &str, alg: &str, curve: &str, is_ca: bool) -> GenerateKeyPair
         crl_distribution_points: vec![],
         ocsp_urls: vec![],
         ca_issuer_urls: vec![],
+        extra: Default::default(),
     }
 }
 
@@ -205,6 +206,40 @@ fn keytool_keystores_open_in_keystore_studio() {
     assert!(!unlocked.entries[0].locked && unlocked.entries[0].private_key_pem.is_some());
 }
 
+/// keytool stores the CA certificates of a key's chain under their subject names, next to the
+/// trusted entries. Only what `keytool -list` shows may appear, under the aliases it shows.
+#[test]
+fn keytool_pkcs12_chain_certificates_are_not_extra_entries() {
+    if !have("keytool") {
+        eprintln!("skipped: keytool not found");
+        return;
+    }
+    let dir = tmp();
+    let d = dir.path();
+    let kt = |args: &[&str]| must(d, "keytool", &[args, &["-keystore", "chain.p12", "-storepass", "chainpw1", "-storetype", "PKCS12"]].concat());
+    kt(&["-genkeypair", "-alias", "root", "-keyalg", "EC", "-groupname", "secp256r1", "-dname", "CN=Chain Root, O=Interop", "-ext", "bc:c"]);
+    kt(&["-genkeypair", "-alias", "server", "-keyalg", "EC", "-groupname", "secp256r1", "-dname", "CN=server.example.test, O=Interop"]);
+    kt(&["-certreq", "-alias", "server", "-file", "server.csr"]);
+    kt(&["-gencert", "-alias", "root", "-infile", "server.csr", "-outfile", "server.pem", "-rfc"]);
+    kt(&["-exportcert", "-alias", "root", "-file", "root.pem", "-rfc"]);
+    kt(&["-delete", "-alias", "root"]);
+    let open = || {
+        let ks = keystore::open(d.join("chain.p12").to_str().unwrap(), "chainpw1", &HashMap::new()).unwrap();
+        let mut names: Vec<String> = ks.entries.iter().map(|e| e.alias.clone()).collect();
+        names.sort();
+        names
+    };
+    // The root has to be trusted before keytool accepts the reply and stores the chain.
+    kt(&["-importcert", "-alias", "anchor", "-file", "root.pem", "-noprompt"]);
+    kt(&["-importcert", "-alias", "server", "-file", "server.pem", "-noprompt"]);
+    assert_eq!(open(), ["anchor", "server"]);
+    kt(&["-importcert", "-alias", "second-name", "-file", "root.pem", "-noprompt"]);
+    assert_eq!(open(), ["anchor", "second-name", "server"]);
+    kt(&["-delete", "-alias", "anchor"]);
+    kt(&["-delete", "-alias", "second-name"]);
+    assert_eq!(open(), ["server"]);
+}
+
 #[test]
 fn openssl_pkcs12_variants_open() {
     if !have("openssl") {
@@ -309,7 +344,7 @@ fn certificates_csrs_and_crls_verify_with_openssl() {
 
     // Our CSR verifies in OpenSSL.
     for e in [&p.rsa, &p.ec, &p.ed] {
-        let csr = ops::generate_csr(e, &CsrOptions { subject_dn: None, sans: None, signature_hash: None }).unwrap();
+        let csr = ops::generate_csr(e, &CsrOptions { subject_dn: None, sans: None, signature_hash: None, challenge_password: None }).unwrap();
         write(d.path(), "ours.csr", csr.csr_pem.as_bytes());
         let out = must(d.path(), "openssl", &["req", "-in", "ours.csr", "-noout", "-verify", "-text"]);
         assert!(out.to_lowercase().contains("verify ok"), "{out}");
@@ -338,6 +373,9 @@ fn certificates_csrs_and_crls_verify_with_openssl() {
             crl_distribution_points: vec![],
             ocsp_urls: vec![],
             ca_issuer_urls: vec![],
+            signature_hash: None,
+            renew_from_pem: None,
+            extra: Default::default(),
         },
         &p.inter,
     )
@@ -350,14 +388,15 @@ fn certificates_csrs_and_crls_verify_with_openssl() {
     assert_eq!(m1.trim(), m2.trim());
 
     // CRL signed by the intermediate verifies.
-    let crl = ops::generate_crl(&p.inter, 30, 42, &[RevokedCertEntry { serial_number: p.rsa.serial_number.clone(), revocation_date: "2026-01-15".into(), reason: "keyCompromise".into() }]).unwrap();
+    let crl =
+        ops::generate_crl(&p.inter, 30, 42, &[RevokedCertEntry { serial_number: p.rsa.serial_number.clone(), revocation_date: "2026-01-15".into(), reason: "keyCompromise".into() }], None).unwrap();
     write(d.path(), "crl.pem", crl.pem.as_bytes());
     let out = must(d.path(), "openssl", &["crl", "-in", "crl.pem", "-CAfile", "inter.pem", "-noout", "-text"]);
     assert!(out.contains("verify OK") || out.contains("verify ok"), "{out}");
     assert!(out.contains("Key Compromise") && out.contains("42"), "{out}");
     // OpenSSL rejects the revoked leaf when CRL checking is on.
     write(d.path(), "chain.pem", format!("{}{}", p.root.certificate_chain[0].pem, p.inter.certificate_chain[0].pem).as_bytes());
-    let root_crl = ops::generate_crl(&p.root, 30, 1, &[]).unwrap();
+    let root_crl = ops::generate_crl(&p.root, 30, 1, &[], None).unwrap();
     write(d.path(), "crls.pem", format!("{}{}", crl.pem, root_crl.pem).as_bytes());
     let (ok, out) = run(d.path(), "openssl", &["verify", "-crl_check_all", "-CAfile", "chain.pem", "-CRLfile", "crls.pem", "leaf.pem"]);
     assert!(!ok && out.contains("revoked"), "{out}");
@@ -391,6 +430,9 @@ fn keytool_ca_workflow_with_keystore_studio_ca() {
             crl_distribution_points: vec![],
             ocsp_urls: vec![],
             ca_issuer_urls: vec![],
+            signature_hash: None,
+            renew_from_pem: None,
+            extra: Default::default(),
         },
         &p.inter,
     )
@@ -584,7 +626,7 @@ fn signed_jars_verify_with_jarsigner() {
         let o = zip::write::SimpleFileOptions::default();
         w.add_directory("META-INF/", o).unwrap();
         w.start_file("META-INF/MANIFEST.MF", o).unwrap();
-        w.write_all(b"Manifest-Version: 1.0\r\nMain-Class: com.example.App\r\n\r\n").unwrap();
+        w.write_all(b"Manifest-Version: 1.0\r\nMain-Class: com.example.App\r\n\r\nName: com/example/\r\nSealed: true\r\nImplementation-Version: 4.2\r\n\r\nName: com/example/App.class\r\nJava-Bean: True\r\nSHA1-Digest: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n").unwrap();
         w.start_file("com/example/App.class", o).unwrap();
         w.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52]).unwrap();
         let long = format!("assets/{}/resource.txt", "very-long-directory-name".repeat(4));
@@ -601,9 +643,14 @@ fn signed_jars_verify_with_jarsigner() {
         let v = must(d.path(), "jarsigner", &["-verify", "-verbose", out.to_str().unwrap()]);
         assert!(v.contains("jar verified"), "{}: {v}", e.alias);
         assert!(r.manifest_preview.contains("Main-Class: com.example.App"));
+        assert!(r.manifest_preview.contains("Name: com/example/\r\nSealed: true\r\nImplementation-Version: 4.2\r\n"), "{}", r.manifest_preview);
+        assert!(r.manifest_preview.contains("Name: com/example/App.class\r\nJava-Bean: True\r\nSHA-256-Digest: "), "{}", r.manifest_preview);
+        assert!(!r.manifest_preview.contains("SHA1-Digest") && r.removed_signatures.is_empty());
         // Re-signing an already signed jar replaces the old signature.
         let again = d.path().join(format!("resigned-{}.jar", e.alias));
-        jar::sign_jar(out.to_str().unwrap(), again.to_str().unwrap(), e).unwrap();
+        let resigned = jar::sign_jar(out.to_str().unwrap(), again.to_str().unwrap(), e).unwrap();
+        assert!(resigned.removed_signatures.iter().any(|n| n.ends_with(".SF")), "{:?}", resigned.removed_signatures);
+        assert!(resigned.manifest_preview.contains("Sealed: true"));
         let v = must(d.path(), "jarsigner", &["-verify", again.to_str().unwrap()]);
         assert!(v.contains("jar verified"), "{v}");
         assert!(!d.path().join(format!("resigned-{}.jar.xks-tmp", e.alias)).exists(), "the temp file must be renamed away");
@@ -856,10 +903,20 @@ fn tls_inspection_against_openssl_server() {
             break;
         }
     }
+    // The certificate names 127.0.0.1 but not localhost; the verdict on that must not depend on
+    // the chain being untrusted, and must agree with openssl.
+    let by_name = tls::inspect("localhost", port, 5);
     let _ = server.kill();
     // Reap it, or the killed server lingers as a zombie for the rest of the test run.
     let _ = server.wait();
+    let by_name = by_name.unwrap();
+    assert!(!by_name.trusted && !by_name.hostname_matches, "{:?}", by_name.verification_error);
+    // OpenSSL 4 exits non-zero on a mismatch and earlier versions do not, so read the text.
+    let (_, checkhost) = run(d.path(), "openssl", &["x509", "-in", "cert.pem", "-noout", "-checkhost", "localhost"]);
+    assert!(checkhost.contains("does NOT match"), "{checkhost}");
+    assert!(must(d.path(), "openssl", &["x509", "-in", "cert.pem", "-noout", "-checkip", "127.0.0.1"]).contains("does match"));
     let r = result.unwrap();
+    assert!(r.hostname_matches);
     assert_eq!(r.certificates.len(), 2);
     assert_eq!(r.certificates[0].sha256_fingerprint, p.ec.sha256_fingerprint);
     assert!(!r.trusted, "a private CA must not be reported as trusted");
@@ -1225,4 +1282,1259 @@ fn bouncy_castle_keystores_interop_with_keytool() {
         let opened = keystore::open(d.path().join(&theirs).to_str().unwrap(), "bc-pass-1", &HashMap::new()).unwrap();
         assert_eq!(opened.entries.iter().filter(|e| e.entry_type == "KeyPair" && !e.locked).count(), 2, "{}", format.name());
     }
+}
+
+/// A subordinate CA and its issuer made by openssl, with constraints a replacement must keep.
+fn constrained_ca(dir: &Path) -> (KeystoreEntry, KeystoreEntry) {
+    std::fs::write(
+        dir.join("ca.cnf"),
+        "[req]\ndistinguished_name=dn\n[dn]\n[root]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n\
+         [sub]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign,keyEncipherment\n\
+         nameConstraints=critical,permitted;DNS:corp.example\ncertificatePolicies=1.3.6.1.4.1.99999.7\n\
+         subjectAltName=DNS:ca.corp.example,otherName:1.3.6.1.4.1.311.20.2.3;UTF8:svc@corp.example\n\
+         extendedKeyUsage=serverAuth,1.3.6.1.4.1.99999.9\n1.3.6.1.4.1.99999.1=ASN1:UTF8String:keep me\n",
+    )
+    .unwrap();
+    must(
+        dir,
+        "openssl",
+        &["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "root.key", "-out", "root.pem", "-days", "900", "-subj", "/CN=Ext Root", "-config", "ca.cnf", "-extensions", "root"],
+    );
+    must(dir, "openssl", &["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "sub.key", "-out", "sub.csr", "-subj", "/CN=Constrained CA", "-config", "ca.cnf"]);
+    must(
+        dir,
+        "openssl",
+        &["x509", "-req", "-sha384", "-in", "sub.csr", "-CA", "root.pem", "-CAkey", "root.key", "-CAcreateserial", "-days", "300", "-extfile", "ca.cnf", "-extensions", "sub", "-out", "sub.pem"],
+    );
+    let load = |name: &str| ops::import_key_pair(name, &std::fs::read(dir.join(format!("{name}.key"))).unwrap(), None, Some(&std::fs::read(dir.join(format!("{name}.pem"))).unwrap())).unwrap();
+    (load("root"), load("sub"))
+}
+
+#[test]
+fn renewal_and_rotation_keep_every_extension() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    let d = tmp();
+    let (root, sub) = constrained_ca(d.path());
+    let text = |pem: &str| {
+        write(d.path(), "out.pem", pem.as_bytes());
+        must(d.path(), "openssl", &["x509", "-in", "out.pem", "-noout", "-text"])
+    };
+    let kept = [
+        "X509v3 Name Constraints: critical",
+        "DNS:corp.example",
+        "1.3.6.1.4.1.99999.7",
+        "1.3.6.1.4.1.99999.9",
+        "1.3.6.1.4.1.99999.1",
+        "keep me",
+        "DNS:ca.corp.example",
+        "svc@corp.example",
+        "pathlen:0",
+    ];
+
+    let rotated = ops::rotate_key(&sub, "ECDSA", 0, Some("P-256"), Some(&root)).unwrap();
+    let out = text(&rotated.certificate_chain[0].pem);
+    for needle in kept {
+        assert!(out.contains(needle), "rotation lost {needle}:\n{out}");
+    }
+    assert!(!out.contains("Key Encipherment"), "an EC key cannot encipher:\n{out}");
+
+    let csr = ops::generate_csr(&sub, &CsrOptions { subject_dn: None, sans: None, signature_hash: None, challenge_password: Some("s3cret challenge".into()) }).unwrap();
+    write(d.path(), "renew.csr", csr.csr_pem.as_bytes());
+    let req = must(d.path(), "openssl", &["req", "-in", "renew.csr", "-noout", "-text", "-verify"]);
+    assert!(req.contains("challengePassword") && req.contains("s3cret challenge") && req.contains("svc@corp.example"), "{req}");
+    assert!(x509::parse_csr(&x509::csr_der_from_bytes(csr.csr_pem.as_bytes()).unwrap()).unwrap().challenge_password);
+
+    let mut input = SignCsrInput {
+        csr_pem: csr.csr_pem.clone(),
+        subject_override: None,
+        validity_days: 100,
+        // Ignored for a renewal: the certificate being replaced decides.
+        is_ca: false,
+        path_len: None,
+        sans: vec![],
+        key_usage: vec![],
+        extended_key_usage: vec![],
+        copy_requested_sans: None,
+        copy_requested_usages: None,
+        not_before: String::new(),
+        not_after: String::new(),
+        crl_distribution_points: vec![],
+        ocsp_urls: vec![],
+        ca_issuer_urls: vec![],
+        signature_hash: None,
+        renew_from_pem: Some(sub.certificate_chain[0].pem.clone()),
+        extra: Default::default(),
+    };
+    let renewed = ops::sign_csr(&input, &root).unwrap();
+    let out = text(&renewed.certificate.pem);
+    for needle in kept.iter().chain(&["Key Encipherment", "sha384WithRSAEncryption"]) {
+        assert!(out.contains(needle), "renewal lost {needle}:\n{out}");
+    }
+    input.signature_hash = Some("SHA-512".into());
+    assert!(text(&ops::sign_csr(&input, &root).unwrap().certificate.pem).contains("sha512WithRSAEncryption"));
+    // A renewal cannot be used to move the old certificate's powers to another key.
+    input.renew_from_pem = Some(root.certificate_chain[0].pem.clone());
+    assert!(ops::sign_csr(&input, &root).unwrap_err().contains("different key"));
+
+    // Issuing from the request as an ordinary CSR refuses names it cannot write...
+    input.renew_from_pem = None;
+    input.copy_requested_sans = Some(true);
+    let err = ops::sign_csr(&input, &root).unwrap_err();
+    assert!(err.contains("othername"), "{err}");
+    // ...and says which requested extensions it leaves out.
+    must(
+        d.path(),
+        "openssl",
+        &[
+            "req",
+            "-new",
+            "-key",
+            "sub.key",
+            "-out",
+            "ask.csr",
+            "-subj",
+            "/CN=asks",
+            "-config",
+            "ca.cnf",
+            "-addext",
+            "nameConstraints=critical,permitted;DNS:x.test",
+            "-addext",
+            "1.3.6.1.4.1.99999.1=critical,ASN1:UTF8String:x",
+        ],
+    );
+    input.csr_pem = std::fs::read_to_string(d.path().join("ask.csr")).unwrap();
+    let signed = ops::sign_csr(&input, &root).unwrap();
+    assert_eq!(signed.not_copied.len(), 2, "{:?}", signed.not_copied);
+    assert!(signed.not_copied.iter().any(|n| n.contains("2.5.29.30") && n.contains("critical")), "{:?}", signed.not_copied);
+}
+
+/// The matcher's verdicts and fingerprints against `openssl pkey/x509/req -pubkey`.
+#[test]
+fn key_matcher_agrees_with_openssl_public_keys() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    for (name, algorithm) in
+        [("rsa", vec!["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]), ("ec", vec!["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"]), ("ed", vec!["-algorithm", "ED25519"])]
+    {
+        let key = format!("{name}.key");
+        let mut args = vec!["genpkey"];
+        args.extend(&algorithm);
+        args.extend(["-out", key.as_str()]);
+        must(dir, "openssl", &args);
+        let (enc, crt, csr, public) = (format!("{name}.enc"), format!("{name}.crt"), format!("{name}.csr"), format!("{name}.pub.der"));
+        must(dir, "openssl", &["pkcs8", "-topk8", "-in", &key, "-passout", "pass:pw", "-out", &enc]);
+        must(dir, "openssl", &["req", "-x509", "-new", "-key", &key, "-subj", "/CN=match.test", "-days", "5", "-out", &crt]);
+        must(dir, "openssl", &["req", "-new", "-key", &key, "-subj", "/CN=match.test", "-out", &csr]);
+        must(dir, "openssl", &["pkey", "-in", &key, "-pubout", "-outform", "DER", "-out", &public]);
+        let expected = keystore_studio_lib::util::colon_hex(&keystore_studio_lib::util::sha256(&std::fs::read(dir.join(&public)).unwrap()));
+        // What openssl derives from the certificate and the request is that same key.
+        for args in [["x509", "-in", crt.as_str(), "-noout", "-pubkey"].as_slice(), ["req", "-in", csr.as_str(), "-noout", "-pubkey"].as_slice()] {
+            let pem_text = must(dir, "openssl", args);
+            let der = keystore_studio_lib::util::pem_blocks(&pem_text).remove(0).der;
+            assert_eq!(der, std::fs::read(dir.join(&public)).unwrap());
+        }
+        let source = |file: &str, password: Option<&str>| matcher::MatchSource { name: file.into(), data: std::fs::read(dir.join(file)).unwrap(), password: password.map(String::from) };
+        let r = matcher::compare(&[source(&key, None), source(&enc, Some("pw")), source(&crt, None), source(&csr, None), source(&public, None)]).unwrap();
+        assert!(r.all_match, "{name}: {r:?}");
+        for item in &r.items {
+            assert_eq!(item.spki_sha256.as_deref(), Some(expected.as_str()), "{name}: {item:?}");
+        }
+        // Without its password the encrypted key is reported, not guessed.
+        let r = matcher::compare(&[source(&enc, None), source(&crt, None)]).unwrap();
+        assert!(!r.all_match && r.items[0].error.is_some() && r.pairs.is_empty(), "{r:?}");
+    }
+    let source = |file: &str| matcher::MatchSource { name: file.into(), data: std::fs::read(dir.join(file)).unwrap(), password: None };
+    let r = matcher::compare(&[source("rsa.key"), source("ec.crt")]).unwrap();
+    assert!(!r.all_match && !r.pairs[0].matches);
+}
+
+/// One row of `openssl asn1parse -i`: offset, depth, header length, length (None = inf),
+/// constructed, tag name.
+type Asn1Row = (usize, usize, usize, Option<usize>, bool, String);
+
+fn asn1parse_rows(output: &str) -> Vec<Asn1Row> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (offset, rest) = line.trim_start().split_once(":d=")?;
+            let (depth, rest) = rest.split_once("hl=")?;
+            let (hl, rest) = rest.split_once("l=")?;
+            let (length, rest) = rest.trim_start().split_once(' ')?;
+            let (kind, name) = rest.trim_start().split_once(": ")?;
+            let name = name.trim_start().split("  ").next().unwrap_or("").split(':').next().unwrap_or("").trim();
+            let name = match name.strip_prefix("cont [") {
+                Some(n) => format!("[{}]", n.trim_end_matches(']').trim()),
+                None => name.to_string(),
+            };
+            Some((offset.parse().ok()?, depth.trim().parse().ok()?, hl.trim().parse().ok()?, length.parse().ok(), kind == "cons", name))
+        })
+        .collect()
+}
+
+/// Offsets, depths, lengths and tags of the viewer against `openssl asn1parse -i`, including
+/// BER indefinite lengths and the structures nested in OCTET STRINGs (`-strparse`).
+#[test]
+fn asn1_viewer_matches_openssl_asn1parse() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    must(
+        dir,
+        "openssl",
+        &["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "k.pem", "-subj", "/CN=asn1.test/O=Org", "-addext", "subjectAltName=DNS:asn1.test,IP:10.0.0.1", "-days", "5", "-out", "c.pem"],
+    );
+    must(dir, "openssl", &["x509", "-in", "c.pem", "-outform", "DER", "-out", "cert.der"]);
+    must(dir, "openssl", &["req", "-new", "-key", "k.pem", "-subj", "/CN=asn1.test", "-outform", "DER", "-out", "csr.der"]);
+    must(dir, "openssl", &["pkcs12", "-export", "-inkey", "k.pem", "-in", "c.pem", "-passout", "pass:pw", "-out", "store.der"]);
+    write(dir, "content.txt", &[b'x'; 6000]);
+    must(dir, "openssl", &["cms", "-sign", "-binary", "-nodetach", "-stream", "-indef", "-signer", "c.pem", "-inkey", "k.pem", "-in", "content.txt", "-outform", "DER", "-out", "cms.der"]);
+    let mut saw_indefinite = false;
+    for file in ["cert.der", "csr.der", "store.der", "cms.der"] {
+        let theirs = asn1parse_rows(&must(dir, "openssl", &["asn1parse", "-inform", "DER", "-i", "-in", file]));
+        assert!(theirs.len() > 10, "{file}");
+        let bytes = std::fs::read(dir.join(file)).unwrap();
+        let tree = asn1::parse(&bytes, 0, true).unwrap();
+        assert!(tree.warnings.is_empty(), "{file}: {:?}", tree.warnings);
+        // Nothing in these files is an unencrypted private key, so nothing is withheld.
+        let guarded = asn1::parse(&bytes, 0, false).unwrap();
+        assert!(!guarded.contains_private_key && guarded.nodes.iter().all(|n| !n.hidden), "{file} was taken for a private key");
+        // openssl does not descend into primitive values unless asked, so those rows are compared below.
+        let mut skip = None;
+        let mut ours: Vec<Asn1Row> = Vec::new();
+        for n in &tree.nodes {
+            if skip.is_some_and(|d| n.depth > d) {
+                continue;
+            }
+            skip = n.encapsulates.then_some(n.depth);
+            saw_indefinite |= n.indefinite;
+            ours.push((n.offset, n.depth, n.header_len, (!n.indefinite).then_some(n.length), n.constructed, n.name.clone()));
+        }
+        assert_eq!(ours.len(), theirs.len(), "{file}");
+        for (a, b) in ours.iter().zip(&theirs) {
+            assert_eq!(a, b, "{file}");
+        }
+        // Every nested structure the viewer opens reads the same with -strparse.
+        let mut checked = 0;
+        for (i, n) in tree.nodes.iter().enumerate().filter(|(_, n)| n.encapsulates) {
+            let offset = n.offset.to_string();
+            // -strparse cannot be applied twice, so only values openssl reaches directly.
+            if !theirs.iter().any(|r| r.0 == n.offset) {
+                continue;
+            }
+            let inner = asn1parse_rows(&must(dir, "openssl", &["asn1parse", "-inform", "DER", "-i", "-in", file, "-strparse", &offset]));
+            let base = n.offset + n.header_len + usize::from(n.name == "BIT STRING");
+            let mut nested = None;
+            let mine: Vec<Asn1Row> = tree.nodes[i + 1..]
+                .iter()
+                .take_while(|c| c.depth > n.depth)
+                .filter(|c| {
+                    if nested.is_some_and(|d| c.depth > d) {
+                        return false;
+                    }
+                    nested = c.encapsulates.then_some(c.depth);
+                    true
+                })
+                .map(|c| (c.offset - base, c.depth - n.depth - 1, c.header_len, Some(c.length), c.constructed, c.name.clone()))
+                .collect();
+            assert_eq!(mine, inner, "{file} at {offset}");
+            checked += 1;
+        }
+        assert!(checked > 0 || file == "cms.der", "{file}: nothing nested was checked");
+    }
+    assert!(saw_indefinite, "openssl produced no indefinite lengths to compare");
+    // openssl's key encodings are all recognised as private, wherever they are.
+    must(dir, "openssl", &["pkey", "-in", "k.pem", "-outform", "DER", "-out", "key.der"]);
+    must(dir, "openssl", &["pkey", "-in", "k.pem", "-traditional", "-outform", "DER", "-out", "rsa.der"]);
+    must(dir, "openssl", &["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "ec.pem"]);
+    must(dir, "openssl", &["pkey", "-in", "ec.pem", "-traditional", "-outform", "DER", "-out", "sec1.der"]);
+    must(dir, "openssl", &["pkcs12", "-export", "-inkey", "k.pem", "-in", "c.pem", "-keypbe", "NONE", "-passout", "pass:pw", "-out", "clear.der"]);
+    for file in ["key.der", "rsa.der", "sec1.der", "clear.der"] {
+        let guarded = asn1::parse(&std::fs::read(dir.join(file)).unwrap(), 0, false).unwrap();
+        assert!(guarded.contains_private_key && guarded.hex.is_empty() && guarded.nodes.iter().any(|n| n.hidden), "{file} was not recognised as private");
+    }
+}
+
+fn rows_text(report: &container::Report) -> String {
+    report.sections.iter().flat_map(|s| s.rows.iter().map(move |r| format!("{} | {} | {}\n", s.title, r.label, r.value))).collect()
+}
+
+fn titles(report: &container::Report) -> Vec<&str> {
+    report.findings.iter().map(|f| f.title.as_str()).collect()
+}
+
+/// The PKCS#12 report against `openssl pkcs12 -info -noout`, for modern, legacy, MAC-less,
+/// PBMAC1-free and low-iteration files.
+#[test]
+fn pkcs12_container_report_matches_openssl_info() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    must(dir, "openssl", &["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "k.pem", "-subj", "/CN=p12.test", "-days", "5", "-out", "c.pem"]);
+    let export = |name: &str, extra: &[&str]| {
+        let mut args = vec!["pkcs12", "-export", "-inkey", "k.pem", "-in", "c.pem", "-name", "server", "-passout", "pass:pw", "-out", name];
+        args.extend_from_slice(extra);
+        run(dir, "openssl", &args)
+    };
+    // Modern defaults.
+    assert!(export("modern.p12", &["-iter", "3000"]).0);
+    let info = must(dir, "openssl", &["pkcs12", "-info", "-noout", "-in", "modern.p12", "-passin", "pass:pw"]);
+    assert!(info.contains("MAC: sha256, Iteration 3000"), "{info}");
+    assert!(info.contains("PBES2, PBKDF2, AES-256-CBC, Iteration 3000, PRF hmacWithSHA256"), "{info}");
+    let bytes = std::fs::read(dir.join("modern.p12")).unwrap();
+    let report = container::report(&bytes, Some("pw")).unwrap();
+    let text = rows_text(&report);
+    assert!(text.contains("HMAC with SHA-256") && text.contains("Iterations | 3000") && text.contains("Verified with the password | yes"), "{text}");
+    assert_eq!(text.matches("PBES2 (PBKDF2-HMAC-SHA256, AES-256-CBC, 3000 iterations)").count(), 2, "{text}");
+    assert!(text.contains("Certificate 'server'") && text.contains("Private key 'server'"), "{text}");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    // openssl's salt and MAC lengths.
+    let lengths = info.lines().find(|l| l.starts_with("MAC length:")).expect("MAC length line");
+    let salt = lengths.rsplit(' ').next().unwrap();
+    assert!(text.contains(&format!("Salt length | {salt} bytes")), "{lengths}\n{text}");
+    assert!(rows_text(&container::report(&bytes, Some("wrong")).unwrap()).contains("Verified with the password | no"));
+    let blind = rows_text(&container::report(&bytes, None).unwrap());
+    assert!(blind.contains("encrypted; give the password") && !blind.contains("Certificate 'server'"), "{blind}");
+
+    // Low iterations and an unencrypted key.
+    assert!(export("weak.p12", &["-iter", "1", "-keypbe", "NONE", "-macalg", "sha1"]).0);
+    let info = must(dir, "openssl", &["pkcs12", "-info", "-noout", "-in", "weak.p12", "-passin", "pass:pw"]);
+    assert!(info.contains("MAC: sha1, Iteration 1") && info.contains("Key bag") && !info.contains("Shrouded"), "{info}");
+    let report = container::report(&std::fs::read(dir.join("weak.p12")).unwrap(), None).unwrap();
+    for title in ["SHA-1 integrity MAC", "Low iteration count", "Unencrypted private key"] {
+        assert!(titles(&report).contains(&title), "{title}: {:?}", report.findings);
+    }
+
+    // No MAC at all.
+    assert!(export("nomac.p12", &["-nomac"]).0);
+    let report = container::report(&std::fs::read(dir.join("nomac.p12")).unwrap(), None).unwrap();
+    assert!(titles(&report).contains(&"No integrity MAC"), "{:?}", report.findings);
+
+    // The legacy profile: RC2 and Triple DES (needs the legacy provider where RC2 lives).
+    if export("legacy.p12", &["-legacy"]).0 {
+        let info = must(dir, "openssl", &["pkcs12", "-legacy", "-info", "-noout", "-in", "legacy.p12", "-passin", "pass:pw"]);
+        assert!(info.contains("pbeWithSHA1And40BitRC2-CBC, Iteration 2048") && info.contains("pbeWithSHA1And3-KeyTripleDES-CBC, Iteration 2048"), "{info}");
+        let report = container::report(&std::fs::read(dir.join("legacy.p12")).unwrap(), Some("pw")).unwrap();
+        let text = rows_text(&report);
+        assert!(text.contains("PBE-SHA1-RC2-40, 2048 iterations") && text.contains("PBE-SHA1-3DES, 2048 iterations"), "{text}");
+        assert!(titles(&report).contains(&"RC2 encryption") && titles(&report).contains(&"Triple DES encryption"), "{:?}", report.findings);
+    } else {
+        eprintln!("legacy PKCS#12 not checked: this openssl has no legacy provider");
+    }
+}
+
+/// JKS and JCEKS: entry kinds as `keytool -list` shows them, and the JCEKS iteration count the
+/// JDK was told to use.
+#[test]
+fn jks_container_report_matches_keytool() {
+    if !have("keytool") {
+        eprintln!("skipping: keytool not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    let common = ["-storepass", "interop-pw", "-keypass", "interop-pw"];
+    for store in ["JKS", "JCEKS"] {
+        let file = format!("k.{}", store.to_lowercase());
+        let mut args = vec![
+            "-J-Djdk.jceks.iterationCount=12345",
+            "-genkeypair",
+            "-alias",
+            "server",
+            "-keyalg",
+            "EC",
+            "-groupname",
+            "secp256r1",
+            "-dname",
+            "CN=jks.test",
+            "-keystore",
+            file.as_str(),
+            "-storetype",
+            store,
+        ];
+        args.extend(common);
+        must(dir, "keytool", &args);
+        if store == "JCEKS" {
+            let mut args = vec!["-J-Djdk.jceks.iterationCount=12000", "-genseckey", "-alias", "secret", "-keyalg", "AES", "-keysize", "256", "-keystore", file.as_str(), "-storetype", store];
+            args.extend(common);
+            must(dir, "keytool", &args);
+        }
+        let listing = must(dir, "keytool", &["-list", "-keystore", &file, "-storepass", "interop-pw", "-storetype", store]);
+        let report = container::report(&std::fs::read(dir.join(&file)).unwrap(), Some("interop-pw")).unwrap();
+        let text = rows_text(&report);
+        assert_eq!(report.format, store);
+        assert!(text.contains("Verified with the password | yes"), "{text}");
+        let entries = if store == "JCEKS" { 2 } else { 1 };
+        assert!(listing.contains(&format!("contains {entries} entr")), "{listing}");
+        assert!(text.contains(&format!("Entries | {entries}")), "{text}");
+        assert!(listing.contains("PrivateKeyEntry") && text.contains("Private key 'server' (1 certificate)"), "{text}");
+        if store == "JCEKS" {
+            assert!(text.contains("PBEWithMD5AndTripleDES, 12345 iterations"), "{text}");
+            assert!(listing.contains("SecretKeyEntry") && text.contains("Secret key 'secret' | PBEWithMD5AndTripleDES, 12000 iterations"), "{text}");
+            assert!(titles(&report).contains(&"MD5-based key protection"), "{:?}", report.findings);
+        } else {
+            assert!(text.contains("Sun JKS KeyProtector"), "{text}");
+            assert!(titles(&report).contains(&"Weak private key protection"), "{:?}", report.findings);
+        }
+    }
+}
+
+/// Real Bouncy Castle BCFKS files: the integrity iteration count reported is the one
+/// `openssl asn1parse` shows after the PBKDF2 identifier.
+#[test]
+fn bcfks_container_report_matches_openssl_asn1parse() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.bcfks");
+    let bytes = std::fs::read(&path).unwrap();
+    let parsed = must(path.parent().unwrap(), "openssl", &["asn1parse", "-inform", "DER", "-in", "sample.bcfks"]);
+    // Every PBKDF2 parameter block is: OBJECT PBKDF2, SEQUENCE, OCTET STRING salt, INTEGER count.
+    let lines: Vec<&str> = parsed.lines().collect();
+    let counts: Vec<u64> =
+        lines.iter().enumerate().filter(|(_, l)| l.contains("OBJECT") && l.ends_with(":PBKDF2")).map(|(i, _)| u64::from_str_radix(lines[i + 3].rsplit(':').next().unwrap(), 16).unwrap()).collect();
+    assert_eq!(counts.len(), 2, "{parsed}");
+    let report = container::report(&bytes, Some("changeit")).unwrap();
+    let text = rows_text(&report);
+    // The store's encryption comes first in the file, its integrity check last.
+    assert!(text.contains(&format!("Encryption | PBES2 (PBKDF2-HMAC-SHA512, AES-256-CCM, {} iterations)", counts[0])), "{counts:?}\n{text}");
+    assert!(text.contains(&format!("Key derivation | PBKDF2-HMAC-SHA512, {} iterations", counts[1])), "{counts:?}\n{text}");
+    assert!(parsed.contains("hmacWithSHA512") && text.contains("MAC | HMAC-SHA512"), "{text}");
+    assert!(text.contains("Verified with the password | yes") && text.contains("Private key 'server'"), "{text}");
+    // A store from Bouncy Castle's own tests, with every kind of entry.
+    let kwp = std::fs::read(path.parent().unwrap().join("bouncycastle/kwpKeyStore.bcfks")).unwrap();
+    let text = rows_text(&container::report(&kwp, Some("hello world")).unwrap());
+    assert!(text.contains("Private key 'privkey'") && text.contains("Certificate 'trusted'") && text.contains("Secret key 'secret1'") && text.contains("Secret key 'secret2'"), "{text}");
+    let blind = rows_text(&container::report(&bytes, None).unwrap());
+    assert!(blind.contains("encrypted; give the password") && !blind.contains("server"), "{blind}");
+}
+
+/// Selected lint checks against certificates openssl builds to order. `openssl x509 -text`
+/// confirms each fixture has the property, and where `openssl verify -x509_strict` enforces the
+/// same rule it has to reject the certificate too.
+#[test]
+fn lint_findings_match_openssl_fixtures() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    let ca_ext = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n";
+    write(dir, "ca.ext", ca_ext.as_bytes());
+    must(dir, "openssl", &["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "ca.key"]);
+    must(dir, "openssl", &["req", "-new", "-key", "ca.key", "-subj", "/CN=Lint Test CA/C=US", "-out", "ca.csr"]);
+    must(dir, "openssl", &["x509", "-req", "-in", "ca.csr", "-signkey", "ca.key", "-days", "3000", "-extfile", "ca.ext", "-out", "ca.pem"]);
+    must(dir, "openssl", &["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "ec.key"]);
+    must(dir, "openssl", &["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:1024", "-out", "small.key"]);
+
+    // Signs a request for `subject` under the test CA with exactly these extensions.
+    let issue = |name: &str, key: &str, subject: &str, days: &str, extensions: &str, extra: &[&str]| -> Vec<u8> {
+        let (csr, ext, pem) = (format!("{name}.csr"), format!("{name}.ext"), format!("{name}.pem"));
+        write(dir, &ext, extensions.as_bytes());
+        must(dir, "openssl", &["req", "-new", "-key", key, "-subj", subject, "-out", &csr]);
+        let mut args = vec!["x509", "-req", "-in", csr.as_str(), "-CA", "ca.pem", "-CAkey", "ca.key", "-days", days, "-extfile", ext.as_str(), "-out", pem.as_str()];
+        if !extra.contains(&"-set_serial") {
+            args.extend(["-set_serial", "0x1122334455667788990011"]);
+        }
+        args.extend_from_slice(extra);
+        must(dir, "openssl", &args);
+        keystore_studio_lib::util::pem_blocks(&std::fs::read_to_string(dir.join(&pem)).unwrap()).remove(0).der
+    };
+    let text = |name: &str| must(dir, "openssl", &["x509", "-in", &format!("{name}.pem"), "-noout", "-text"]);
+    let strict = |name: &str| run(dir, "openssl", &["verify", "-x509_strict", "-CAfile", "ca.pem", &format!("{name}.pem")]);
+    let ids = |der: &[u8], profile: &str| lint::lint(der, profile).unwrap().findings.iter().map(|f| f.id).collect::<Vec<_>>();
+    let ids_ids = "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n";
+    let leaf = |san: &str| format!("keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName={san}\n{ids_ids}");
+
+    // Clean certificates: nothing to report, and openssl agrees they are well formed.
+    let good = issue("good", "ec.key", "/CN=www.keystore-studio.org", "199", &leaf("DNS:www.keystore-studio.org"), &[]);
+    assert_eq!(ids(&good, "private"), Vec::<&str>::new());
+    assert!(strict("good").0, "{}", strict("good").1);
+    let web = format!(
+        "{}certificatePolicies=2.23.140.1.2.1\ncrlDistributionPoints=URI:http://crl.keystore-studio.org/ca.crl\nauthorityInfoAccess=caIssuers;URI:http://ca.keystore-studio.org/ca.der\n",
+        leaf("DNS:www.keystore-studio.org")
+    );
+    let good_web = issue("goodweb", "ec.key", "/CN=www.keystore-studio.org", "90", &web, &[]);
+    assert_eq!(ids(&good_web, "web"), Vec::<&str>::new());
+    assert_eq!(lint::lint(&good_web, "auto").unwrap().profile, "private", "no CT timestamps");
+    let ca_der = keystore_studio_lib::util::pem_blocks(&std::fs::read_to_string(dir.join("ca.pem")).unwrap()).remove(0).der;
+    assert_eq!(ids(&ca_der, "private"), Vec::<&str>::new());
+
+    // Missing authority key identifier.
+    let no_aki = issue(
+        "noaki",
+        "ec.key",
+        "/CN=a.keystore-studio.org",
+        "90",
+        "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:a.keystore-studio.org\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=none\n",
+        &[],
+    );
+    assert!(!text("noaki").contains("Authority Key Identifier"));
+    assert!(ids(&no_aki, "private").contains(&"authority_key_id_missing"));
+    assert!(strict("noaki").1.contains("Missing Authority Key Identifier"), "{}", strict("noaki").1);
+
+    // EC key with an encipherment bit.
+    let ec_usage = issue("ecku", "ec.key", "/CN=a.keystore-studio.org", "90", &leaf("DNS:a.keystore-studio.org").replace("digitalSignature", "digitalSignature,keyEncipherment"), &[]);
+    assert!(text("ecku").contains("Key Encipherment"));
+    assert!(ids(&ec_usage, "private").contains(&"ec_encipherment"));
+
+    // A purpose the key usage does not allow, and keyCertSign on a leaf.
+    let wrong = issue("wrongku", "ec.key", "/CN=a.keystore-studio.org", "90", &leaf("DNS:a.keystore-studio.org").replace("digitalSignature", "keyCertSign"), &[]);
+    let found = ids(&wrong, "private");
+    assert!(found.contains(&"eku_key_usage") && found.contains(&"cert_sign_without_ca"), "{found:?}");
+    assert!(!strict("wrongku").0);
+
+    // Names: the common name is missing from the SAN, an underscore, an internal name, a private address.
+    let names = issue("names", "ec.key", "/CN=other.keystore-studio.org", "90", &leaf("DNS:a_b.keystore-studio.org,DNS:db.internal,IP:10.0.0.1"), &[]);
+    assert!(text("names").contains("DNS:a_b.keystore-studio.org, DNS:db.internal, IP Address:10.0.0.1"), "{}", text("names"));
+    let found = ids(&names, "web");
+    for id in ["common_name_not_in_san", "dns_name_syntax", "web_internal_name", "web_reserved_ip", "web_policies_missing", "web_no_revocation", "web_no_ca_issuers"] {
+        assert!(found.contains(&id), "{id}: {found:?}");
+    }
+    let found = ids(&names, "private");
+    assert!(found.contains(&"common_name_not_in_san") && !found.contains(&"web_internal_name"), "{found:?}");
+
+    // No SAN at all, and a lifetime over both limits.
+    let long = issue("long", "ec.key", "/CN=a.keystore-studio.org", "900", &format!("keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth,emailProtection\n{ids_ids}"), &[]);
+    assert!(!text("long").contains("Subject Alternative Name"));
+    let found = ids(&long, "web");
+    for id in ["server_without_san", "web_validity", "web_eku_extra", "web_client_auth"] {
+        assert!(found.contains(&id), "{id}: {found:?}");
+    }
+    assert!(ids(&long, "private").contains(&"private_validity"));
+
+    // A weak key signed with SHA-1, a short serial.
+    let weak = issue("weak", "small.key", "/CN=a.keystore-studio.org", "90", &leaf("DNS:a.keystore-studio.org"), &["-sha1", "-set_serial", "5"]);
+    assert!(text("weak").contains("1024 bit") && text("weak").contains("sha1WithRSAEncryption"), "{}", text("weak"));
+    let found = ids(&weak, "web");
+    for id in ["weak_key", "weak_signature", "serial_short"] {
+        assert!(found.contains(&id), "{id}: {found:?}");
+    }
+
+    // An empty subject needs a critical SAN.
+    let empty = issue("empty", "ec.key", "/", "90", &leaf("DNS:a.keystore-studio.org"), &[]);
+    assert!(ids(&empty, "private").contains(&"empty_subject_san_not_critical"));
+    // OpenSSL accepts this one; its text shows the property: no subject, and no "critical" on the name.
+    assert!(text("empty").contains("Subject: \n") && text("empty").contains("X509v3 Subject Alternative Name: \n"), "{}", text("empty"));
+
+    // CA mistakes, one certificate each, which strict verification refuses as an issuer.
+    for (name, extensions, id, openssl_says) in [
+        ("bc", "basicConstraints=CA:TRUE\nkeyUsage=critical,keyCertSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n", "basic_constraints_not_critical", ""),
+        (
+            "nocertsign",
+            "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n",
+            "ca_without_cert_sign",
+            "key usage does not include certificate signing",
+        ),
+        (
+            "noski",
+            "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nsubjectKeyIdentifier=none\nauthorityKeyIdentifier=keyid\n",
+            "ca_subject_key_id_missing",
+            "Missing Subject Key Identifier",
+        ),
+        ("noku", "basicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n", "ca_without_key_usage", "CA cert does not include key usage extension"),
+    ] {
+        let sub_ca = issue(name, "ec.key", &format!("/CN=Sub {name}"), "900", extensions, &[]);
+        let found = ids(&sub_ca, "private");
+        assert!(found.contains(&id), "{name}: {found:?}");
+        // A leaf under it, so openssl judges it as the CA it claims to be.
+        // OpenSSL 3.0 refuses `keyid` under an issuer without a key identifier; later versions omit it.
+        let mut under = leaf("DNS:u.keystore-studio.org");
+        if name == "noski" {
+            under = under.replace("authorityKeyIdentifier=keyid", "authorityKeyIdentifier=none");
+        }
+        write(dir, "under.ext", under.as_bytes());
+        must(dir, "openssl", &["req", "-new", "-key", "ec.key", "-subj", "/CN=u.keystore-studio.org", "-out", "under.csr"]);
+        must(dir, "openssl", &["x509", "-req", "-in", "under.csr", "-CA", &format!("{name}.pem"), "-CAkey", "ec.key", "-days", "30", "-extfile", "under.ext", "-out", "under.pem", "-set_serial", "7"]);
+        let (ok, output) = run(dir, "openssl", &["verify", "-x509_strict", "-CAfile", "ca.pem", "-untrusted", &format!("{name}.pem"), "under.pem"]);
+        if openssl_says.is_empty() {
+            // OpenSSL does not enforce this one; its text shows the property.
+            assert!(text(name).contains("X509v3 Basic Constraints: \n"), "{}", text(name));
+        } else {
+            assert!(!ok && output.contains(openssl_says), "{name}: {output}");
+        }
+    }
+
+    // What this app issues by default passes.
+    let p = pki();
+    for entry in [&p.rsa, &p.ec, &p.inter, &p.root] {
+        let der = entry::chain_der(entry).unwrap().remove(0);
+        let report = lint::lint(&der, "private").unwrap();
+        let errors: Vec<_> = report.findings.iter().filter(|f| f.severity == "error").collect();
+        assert!(errors.is_empty(), "{}: {errors:?}", entry.alias);
+    }
+}
+
+/// The names and contents of a ZIP's entries.
+type ZipEntries = Vec<(String, Vec<u8>)>;
+
+/// Writes a ZIP of these entries.
+fn write_zip(path: &Path, entries: &[(String, Vec<u8>)]) {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for (name, data) in entries {
+        w.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+fn read_zip(path: &Path) -> Vec<(String, Vec<u8>)> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    (0..archive.len())
+        .map(|i| {
+            let mut f = archive.by_index(i).unwrap();
+            let name = String::from_utf8_lossy(f.name_raw()).to_string();
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            (name, data)
+        })
+        .collect()
+}
+
+/// JAR verification against `jarsigner -verify` and `keytool -printcert -jarfile`, on archives
+/// jarsigner signed (and this app), then tampered with in each of the ways that matter.
+#[test]
+fn jar_verification_agrees_with_jarsigner() {
+    if !have("jarsigner") || !have("keytool") {
+        eprintln!("skipping: jarsigner or keytool not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    let long = format!("assets/{}/résumé.txt", "very-long-directory-name".repeat(4));
+    let content: Vec<(String, Vec<u8>)> = vec![
+        ("com/example/App.class".into(), vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52]),
+        (long.clone(), b"hello".to_vec()),
+        ("META-INF/services/com.example.Service".into(), b"com.example.Impl\n".to_vec()),
+        ("big.bin".into(), (0..300_000u32).map(|i| (i * 7) as u8).collect()),
+    ];
+    write_zip(&dir.join("app.jar"), &content);
+    let genkey = |alias: &str, algorithm: &[&str]| {
+        let mut args = vec!["-genkeypair", "-alias", alias, "-dname", "CN=Signer", "-validity", "30", "-keystore", "s.p12", "-storetype", "PKCS12", "-storepass", "interop-pw"];
+        args.extend_from_slice(algorithm);
+        must(dir, "keytool", &args);
+    };
+    genkey("rsa", &["-keyalg", "RSA", "-keysize", "2048"]);
+    genkey("ec", &["-keyalg", "EC", "-groupname", "secp384r1"]);
+    let sign = |input: &str, output: &str, alias: &str, extra: &[&str]| {
+        let mut args = vec!["-keystore", "s.p12", "-storepass", "interop-pw", "-signedjar", output];
+        args.extend_from_slice(extra);
+        args.extend([input, alias]);
+        must(dir, "jarsigner", &args);
+    };
+    sign("app.jar", "rsa.jar", "rsa", &[]);
+    sign("app.jar", "ec.jar", "ec", &["-sectionsonly", "-digestalg", "SHA-384"]);
+    sign("rsa.jar", "two.jar", "ec", &[]);
+    let verify = |name: &str| jarverify::verify(dir.join(name).to_str().unwrap(), None).unwrap();
+    let jarsigner = |name: &str| run(dir, "jarsigner", &["-verify", "-verbose", name]);
+
+    for (name, signers) in [("rsa.jar", 1), ("ec.jar", 1), ("two.jar", 2)] {
+        assert!(jarsigner(name).1.contains("jar verified"), "{}", jarsigner(name).1);
+        let r = verify(name);
+        assert_eq!((r.status, r.signed, r.total_files, r.signers.len()), ("verified", 4, 4, signers), "{name}: {r:?}");
+        assert!(r.signers.iter().all(|s| s.valid && s.entries_covered == 4), "{r:?}");
+        // The signer certificates keytool prints from the JAR.
+        let printed = must(dir, "keytool", &["-printcert", "-jarfile", name]);
+        for s in &r.signers {
+            assert!(printed.contains(&s.certificates[0].sha256_fingerprint), "{name}: {}\n{printed}", s.certificates[0].sha256_fingerprint);
+        }
+    }
+
+    // This app's own signature reads back too.
+    let p = pki();
+    jar::sign_jar(dir.join("app.jar").to_str().unwrap(), dir.join("ours.jar").to_str().unwrap(), &p.ed).unwrap();
+    let r = verify("ours.jar");
+    assert_eq!((r.status, r.signed), ("verified", 4), "{r:?}");
+
+    let unsigned = verify("app.jar");
+    assert_eq!((unsigned.status, unsigned.unsigned.count), ("unsigned", 4));
+    assert!(jarsigner("app.jar").1.contains("jar is unsigned"));
+
+    for base in ["rsa.jar", "ec.jar"] {
+        let original = read_zip(&dir.join(base));
+        let change = |name: &str, f: &dyn Fn(&mut ZipEntries)| {
+            let mut entries = original.clone();
+            f(&mut entries);
+            write_zip(&dir.join(name), &entries);
+        };
+        let edit = |entries: &mut Vec<(String, Vec<u8>)>, name: &str, from: &str, to: &str| {
+            let e = entries.iter_mut().find(|e| e.0.ends_with(name)).unwrap();
+            let text = String::from_utf8(e.1.clone()).unwrap();
+            assert!(text.contains(from), "{from} not in {text}");
+            e.1 = text.replacen(from, to, 1).into_bytes();
+        };
+
+        change("changed.jar", &|e| e.iter_mut().find(|e| e.0 == "big.bin").unwrap().1[1234] ^= 1);
+        let (ok, out) = jarsigner("changed.jar");
+        assert!(!ok && out.contains("SHA") && out.contains("digest error"), "{base}: {out}");
+        let r = verify("changed.jar");
+        assert_eq!((r.status, r.modified.names.clone()), ("failed", vec!["big.bin".to_string()]), "{base}: {r:?}");
+
+        change("added.jar", &|e| e.push(("extra.class".into(), b"added later".to_vec())));
+        assert!(jarsigner("added.jar").1.contains("unsigned entries"), "{}", jarsigner("added.jar").1);
+        let r = verify("added.jar");
+        assert_eq!((r.status, r.unsigned.names.clone()), ("incomplete", vec!["extra.class".to_string()]), "{base}: {r:?}");
+
+        change("removed.jar", &|e| e.retain(|e| e.0 != long));
+        let r = verify("removed.jar");
+        assert_eq!((r.missing.names.clone(), r.signed), (vec![long.clone()], 3), "{base}: {r:?}");
+
+        // A new digest in the manifest to match changed content: the .SF no longer agrees.
+        change("remanifested.jar", &|e| {
+            e.iter_mut().find(|e| e.0 == "com/example/App.class").unwrap().1 = b"evil".to_vec();
+            let digest = if base == "ec.jar" { keystore_studio_lib::pbe::HashAlg::Sha384.digest(b"evil") } else { keystore_studio_lib::util::sha256(b"evil") };
+            let manifest = e.iter_mut().find(|e| e.0 == "META-INF/MANIFEST.MF").unwrap();
+            let text = String::from_utf8(manifest.1.clone()).unwrap();
+            let at = text.find("Name: com/example/App.class").unwrap();
+            let value = text[at..].find("-Digest: ").unwrap() + at + "-Digest: ".len();
+            let end = value + text[value..].find("\r\n\r\n").unwrap();
+            manifest.1 = format!("{}{}{}", &text[..value], keystore_studio_lib::util::b64(&digest), &text[end..]).into_bytes();
+        });
+        let r = verify("remanifested.jar");
+        assert_eq!(r.status, "failed", "{base}: {r:?}");
+        assert_eq!(r.modified.names, ["com/example/App.class"], "{base}: {r:?}");
+        assert!(!jarsigner("remanifested.jar").1.contains("jar verified.") || !jarsigner("remanifested.jar").0, "{}", jarsigner("remanifested.jar").1);
+
+        change("sf.jar", &|e| edit(e, ".SF", "Created-By: ", "Created-By: x"));
+        let r = verify("sf.jar");
+        assert!(r.status == "failed" && !r.signers[0].valid, "{base}: {r:?}");
+        assert!(!jarsigner("sf.jar").1.contains("jar verified."), "{}", jarsigner("sf.jar").1);
+    }
+
+    // Two entries of one name, and a local header that names another file than the directory.
+    let bytes = std::fs::read(dir.join("rsa.jar")).unwrap();
+    let mut entries = read_zip(&dir.join("rsa.jar"));
+    entries.push(("bug.bin".into(), b"second".to_vec()));
+    write_zip(&dir.join("dup.jar"), &entries);
+    let patch = |data: &mut Vec<u8>, from: &[u8], to: &[u8], only_first: bool| {
+        let mut i = 0;
+        while i + from.len() <= data.len() {
+            if &data[i..i + from.len()] == from {
+                data[i..i + from.len()].copy_from_slice(to);
+                if only_first {
+                    break;
+                }
+            }
+            i += 1;
+        }
+    };
+    let mut dup = std::fs::read(dir.join("dup.jar")).unwrap();
+    patch(&mut dup, b"bug.bin", b"big.bin", false);
+    std::fs::write(dir.join("dup.jar"), &dup).unwrap();
+    let r = verify("dup.jar");
+    assert_eq!((r.status, r.ambiguous.names.clone()), ("failed", vec!["big.bin".to_string()]), "{r:?}");
+    let mut local = bytes;
+    patch(&mut local, b"big.bin", b"bug.bin", true);
+    // The first occurrence of the name is the local header (the manifest is compressed).
+    std::fs::write(dir.join("local.jar"), &local).unwrap();
+    let r = verify("local.jar");
+    assert_eq!((r.status, r.ambiguous.count), ("failed", 1), "{r:?}");
+}
+
+/// Tokens signed by `openssl dgst` verify with the pasted public key, certificate, JWK and JWK
+/// set, in every asymmetric algorithm; this app's PS signatures verify in openssl.
+#[test]
+fn jwt_signatures_interop_with_openssl() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64URL};
+    let d = tmp();
+    let dir = d.path();
+    must(dir, "openssl", &["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "rsa.key"]);
+    for (name, curve) in [("p256", "P-256"), ("p384", "P-384"), ("p521", "P-521")] {
+        must(dir, "openssl", &["genpkey", "-algorithm", "EC", "-pkeyopt", &format!("ec_paramgen_curve:{curve}"), "-out", &format!("{name}.key")]);
+    }
+    must(dir, "openssl", &["genpkey", "-algorithm", "ED25519", "-out", "ed.key"]);
+    for name in ["rsa", "p256", "p384", "p521", "ed"] {
+        let key = format!("{name}.key");
+        must(dir, "openssl", &["pkey", "-in", &key, "-pubout", "-out", &format!("{name}.pub")]);
+        must(dir, "openssl", &["req", "-x509", "-new", "-key", &key, "-subj", &format!("/CN=jwt-{name}"), "-days", "5", "-out", &format!("{name}.crt")]);
+    }
+    let exp = keystore_studio_lib::util::now_ts() + 600;
+    // An ECDSA signature from openssl is DER; JWS wants r and s side by side.
+    let raw_ecdsa = |der: &[u8], width: usize| -> Vec<u8> {
+        let (r, s) = yasna::parse_der(der, |reader| reader.read_sequence(|s| Ok((s.next().read_bigint_bytes()?.0, s.next().read_bigint_bytes()?.0)))).unwrap();
+        [r, s]
+            .iter()
+            .flat_map(|v| {
+                let v = keystore_studio_lib::util::trim_leading_zeros(v);
+                [vec![0u8; width - v.len()], v.to_vec()].concat()
+            })
+            .collect()
+    };
+    let keys_by_alg =
+        [("RS256", "rsa"), ("RS384", "rsa"), ("RS512", "rsa"), ("PS256", "rsa"), ("PS384", "rsa"), ("PS512", "rsa"), ("ES256", "p256"), ("ES384", "p384"), ("ES512", "p521"), ("EdDSA", "ed")];
+    for (alg, name) in keys_by_alg {
+        let input = format!("{}.{}", B64URL.encode(format!(r#"{{"alg":"{alg}"}}"#)), B64URL.encode(format!(r#"{{"sub":"x","exp":{exp}.5}}"#)));
+        write(dir, "input", input.as_bytes());
+        let key = format!("{name}.key");
+        let digest = format!("-sha{}", &alg[alg.len() - 3..]);
+        match &alg[..2] {
+            "RS" | "ES" => {
+                must(dir, "openssl", &["dgst", &digest, "-sign", &key, "-out", "sig", "input"]);
+            }
+            "PS" => {
+                must(dir, "openssl", &["dgst", &digest, "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest", "-sign", &key, "-out", "sig", "input"]);
+            }
+            _ => {
+                must(dir, "openssl", &["pkeyutl", "-sign", "-rawin", "-inkey", &key, "-in", "input", "-out", "sig"]);
+            }
+        }
+        let mut sig = std::fs::read(dir.join("sig")).unwrap();
+        if alg.starts_with("ES") {
+            sig = raw_ecdsa(
+                &sig,
+                match alg {
+                    "ES256" => 32,
+                    "ES384" => 48,
+                    _ => 66,
+                },
+            );
+        }
+        let token = format!("{input}.{}", B64URL.encode(&sig));
+        let public = std::fs::read(dir.join(format!("{name}.pub"))).unwrap();
+        let certificate = std::fs::read(dir.join(format!("{name}.crt"))).unwrap();
+        let spki = keystore_studio_lib::util::pem_blocks(&String::from_utf8_lossy(&public)).remove(0).der;
+        let jwk = keystore_studio_lib::keys::public_jwk_from_spki(&spki).unwrap();
+        let other = keystore_studio_lib::keys::PrivateKey::generate("ECDSA", 0, Some("P-256")).unwrap().public_jwk().unwrap();
+        let set = serde_json::json!({ "keys": [other, jwk] }).to_string();
+        for material in [public.clone(), certificate, jwk.to_string().into_bytes(), set.into_bytes()] {
+            let r = jwt::verify_with_key(&token, &material).unwrap();
+            assert!(r.valid, "{alg}: {} / {}", r.message, String::from_utf8_lossy(&material));
+        }
+        // Tampered payload, a different key, and an HMAC forgery made from the public key.
+        let tampered = format!("{}.{}.{}", token.split('.').next().unwrap(), B64URL.encode(r#"{"sub":"y"}"#), token.split('.').nth(2).unwrap());
+        assert!(!jwt::verify_with_key(&tampered, &public).unwrap().valid);
+        assert!(!jwt::verify_with_key(&token, other.to_string().as_bytes()).unwrap().valid);
+        let forged_input = format!("{}.{}", B64URL.encode(r#"{"alg":"HS256"}"#), B64URL.encode(r#"{"sub":"x"}"#));
+        for material in [public.clone(), jwk.to_string().into_bytes()] {
+            let mac = keystore_studio_lib::pbe::HashAlg::Sha256.hmac(&material, forged_input.as_bytes());
+            let r = jwt::verify_with_key(&format!("{forged_input}.{}", B64URL.encode(mac)), &material).unwrap();
+            assert!(!r.valid && r.message.contains("shared-secret"), "{}", r.message);
+        }
+    }
+
+    // A PS256 token from one key size of curve must not pass as another algorithm.
+    let entry = ops::generate_key_pair(&kp_input("ps", "RSA", "", false), None).unwrap();
+    write(dir, "ps.pub", entry.public_key_pem.as_ref().unwrap().as_bytes());
+    for alg in ["PS256", "PS384", "PS512"] {
+        let claims = jwt::JwtClaims { issuer: "i", subject: "s", audience: "a", validity_minutes: 5, custom_claims_json: "" };
+        let token = jwt::sign(&claims, &entry, Some(alg)).unwrap();
+        let (input, sig) = token.rsplit_once('.').unwrap();
+        write(dir, "input", input.as_bytes());
+        write(dir, "sig", &B64URL.decode(sig).unwrap());
+        let digest = format!("-sha{}", &alg[2..]);
+        let out = must(dir, "openssl", &["dgst", &digest, "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest", "-verify", "ps.pub", "-signature", "sig", "input"]);
+        assert!(out.contains("Verified OK"), "{out}");
+        assert!(jwt::verify(&token, &entry).unwrap().valid);
+    }
+}
+
+/// File checksums and detached signatures against `openssl dgst` and `pkeyutl`, in both
+/// directions.
+#[test]
+fn file_signatures_interop_with_openssl() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    let data: Vec<u8> = (0..2_500_000u32).map(|i| (i % 251) as u8).collect();
+    write(dir, "data.bin", &data);
+    let file = dir.join("data.bin");
+    let file = file.to_str().unwrap();
+    let digests = filesign::digests(file).unwrap();
+    assert_eq!(digests.size, data.len() as u64);
+    for (flag, value) in [("-md5", &digests.md5), ("-sha1", &digests.sha1), ("-sha256", &digests.sha256), ("-sha384", &digests.sha384), ("-sha512", &digests.sha512)] {
+        let out = must(dir, "openssl", &["dgst", flag, "-r", "data.bin"]);
+        assert!(out.starts_with(value.as_str()), "{flag}: {out}");
+    }
+    for (name, algorithm) in [
+        ("rsa", vec!["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]),
+        ("p256", vec!["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]),
+        ("p521", vec!["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-521"]),
+        ("ed", vec!["-algorithm", "ED25519"]),
+    ] {
+        let (key, public) = (format!("{name}.key"), format!("{name}.pub"));
+        let mut args = vec!["genpkey"];
+        args.extend(&algorithm);
+        args.extend(["-out", key.as_str()]);
+        must(dir, "openssl", &args);
+        must(dir, "openssl", &["pkey", "-in", &key, "-pubout", "-out", &public]);
+        let private = keystore_studio_lib::keys::PrivateKey::from_bytes(&std::fs::read(dir.join(&key)).unwrap(), None).unwrap();
+        let public_bytes = std::fs::read(dir.join(&public)).unwrap();
+        let paddings: &[bool] = if name == "rsa" { &[false, true] } else { &[false] };
+        for hash in ["SHA-256", "SHA-512"] {
+            let flag = format!("-{}", hash.to_ascii_lowercase().replace('-', ""));
+            for &pss in paddings {
+                // Ours, checked by openssl.
+                let out = dir.join("ours.sig");
+                filesign::sign(file, out.to_str().unwrap(), &private, hash, pss, false).unwrap();
+                let mut check = if name == "ed" {
+                    vec!["pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", public.as_str(), "-sigfile", "ours.sig", "-in", "data.bin"]
+                } else {
+                    vec!["dgst", flag.as_str(), "-verify", public.as_str(), "-signature", "ours.sig", "data.bin"]
+                };
+                if pss {
+                    check.splice(2..2, ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest"]);
+                }
+                let output = must(dir, "openssl", &check);
+                assert!(output.contains("Verified OK") || output.contains("Signature Verified Successfully"), "{name} {hash} {pss}: {output}");
+                // openssl's, checked here. With PSS openssl picks the longest salt by default.
+                let mut args = if name == "ed" {
+                    vec!["pkeyutl", "-sign", "-rawin", "-inkey", key.as_str(), "-in", "data.bin", "-out", "theirs.sig"]
+                } else {
+                    vec!["dgst", flag.as_str(), "-sign", key.as_str(), "-out", "theirs.sig", "data.bin"]
+                };
+                if pss {
+                    args.splice(2..2, ["-sigopt", "rsa_padding_mode:pss"]);
+                }
+                must(dir, "openssl", &args);
+                let signature = std::fs::read(dir.join("theirs.sig")).unwrap();
+                let r = filesign::verify(file, &signature, &public_bytes, hash, pss).unwrap();
+                assert!(r.valid, "{name} {hash} {pss}: {}", r.message);
+                let base64 = keystore_studio_lib::util::b64(&signature);
+                assert!(filesign::verify(file, base64.as_bytes(), &public_bytes, hash, pss).unwrap().valid);
+                write(dir, "other.bin", &data[..data.len() - 1]);
+                assert!(!filesign::verify(dir.join("other.bin").to_str().unwrap(), &signature, &public_bytes, hash, pss).unwrap().valid);
+            }
+        }
+    }
+}
+
+/// OpenSSH certificates decoded as `ssh-keygen -L` prints them, for every key and CA type.
+#[test]
+fn ssh_certificates_match_ssh_keygen() {
+    if !have("ssh-keygen") {
+        eprintln!("skipping: ssh-keygen not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    let list = |file: &str| {
+        let out = Command::new("ssh-keygen").args(["-L", "-f", file]).env("TZ", "UTC").current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let keygen = |file: &str, kind: &[&str]| {
+        let mut args = vec!["-q", "-N", "", "-C", "someone@host", "-f", file];
+        args.extend_from_slice(kind);
+        must(dir, "ssh-keygen", &args);
+    };
+    let kinds: [(&str, &[&str]); 5] =
+        [("ed", &["-t", "ed25519"]), ("rsa", &["-t", "rsa", "-b", "2048"]), ("p256", &["-t", "ecdsa", "-b", "256"]), ("p384", &["-t", "ecdsa", "-b", "384"]), ("p521", &["-t", "ecdsa", "-b", "521"])];
+    for (name, kind) in kinds {
+        keygen(&format!("ca_{name}"), kind);
+    }
+    for (index, (name, kind)) in kinds.iter().enumerate() {
+        keygen(name, kind);
+        // Sign each key with a CA of another type.
+        let ca = format!("ca_{}", kinds[(index + 1) % kinds.len()].0);
+        let host = index % 2 == 1;
+        let serial = if index == 0 { "18446744073709551615".to_string() } else { (index * 1000).to_string() };
+        let public = format!("{name}.pub");
+        let mut args = vec!["-q", "-s", ca.as_str(), "-I", "id for test", "-z", serial.as_str()];
+        if host {
+            args.extend(["-h", "-n", "web.example.test", "-V", "20260101000000Z:20360101000000Z"]);
+        } else {
+            args.extend(["-n", "alice,bob", "-O", "force-command=/bin/true", "-O", "source-address=10.0.0.0/8", "-O", "no-agent-forwarding", "-V", "20200101000000Z:20200201000000Z"]);
+        }
+        if ca == "ca_rsa" {
+            args.extend(["-t", "rsa-sha2-256"]);
+        }
+        args.push(public.as_str());
+        must(dir, "ssh-keygen", &args);
+        let file = format!("{name}-cert.pub");
+        let line = std::fs::read_to_string(dir.join(&file)).unwrap();
+        let theirs = list(&file);
+        let ours = sshcert::parse_line(line.trim()).unwrap();
+        assert!(theirs.contains(&format!("Type: {} {} certificate", ours.key_type, ours.certificate_type)), "{theirs}");
+        assert!(theirs.contains(&ours.public_key_fingerprint), "{} {theirs}", ours.public_key_fingerprint);
+        assert!(theirs.contains(&ours.ca_fingerprint) && theirs.contains(&format!("(using {})", ours.signature_algorithm)), "{ours:?}\n{theirs}");
+        assert!(theirs.contains(&format!("Key ID: \"{}\"", ours.key_id)), "{theirs}");
+        assert!(theirs.contains(&format!("Serial: {}\n", ours.serial)), "{theirs}");
+        assert_eq!(ours.serial, serial);
+        // "2020-01-01T00:00:00" there, "2020-01-01 00:00:00 UTC" here.
+        for time in [&ours.valid_after, &ours.valid_before] {
+            assert!(theirs.contains(&time.replacen(' ', "T", 1).replace(" UTC", "")), "{time} {theirs}");
+        }
+        let section = |from: &str, to: &str| -> Vec<String> {
+            let start = theirs.find(from).unwrap() + from.len();
+            let end = if to.is_empty() { theirs.len() } else { theirs.find(to).unwrap() };
+            theirs[start..end].lines().map(str::trim).filter(|l| !l.is_empty() && *l != "(none)").map(String::from).collect()
+        };
+        assert_eq!(ours.principals, section("Principals:", "Critical Options:"), "{theirs}");
+        let join = |o: &sshcert::CertOption| if o.value.is_empty() { o.name.clone() } else { format!("{} {}", o.name, o.value) };
+        assert_eq!(ours.critical_options.iter().map(join).collect::<Vec<_>>(), section("Critical Options:", "Extensions:"), "{theirs}");
+        assert_eq!(ours.extensions.iter().map(join).collect::<Vec<_>>(), section("Extensions:", ""), "{theirs}");
+        assert_eq!(ours.validity, if host { "current" } else { "expired" });
+        assert_eq!(ours.signature_valid, Some(true), "{ours:?}");
+        assert_eq!(ours.comment, "someone@host");
+        // One flipped bit in the signed data and the signature no longer verifies.
+        let mut words = line.split_whitespace();
+        let (kind_word, data) = (words.next().unwrap(), words.next().unwrap());
+        let mut blob = keystore_studio_lib::util::unb64(data).unwrap();
+        let at = blob.windows(11).position(|w| w == b"id for test").unwrap();
+        blob[at] ^= 1;
+        let altered = format!("{kind_word} {}", keystore_studio_lib::util::b64(&blob));
+        assert_eq!(sshcert::parse_line(&altered).unwrap().signature_valid, Some(false));
+        // Examine shows it, and truncated data is an error rather than a panic.
+        let examined = keystore_studio_lib::detect::examine(line.as_bytes(), None).unwrap();
+        assert!(examined.ssh_certificate.is_some() && examined.title == "OpenSSH certificate", "{examined:?}");
+        for end in (0..blob.len()).step_by(5) {
+            assert!(sshcert::parse_blob(&blob[..end]).is_err());
+        }
+    }
+    // A certificate that never expires.
+    must(dir, "ssh-keygen", &["-q", "-s", "ca_ed", "-I", "forever", "ed.pub"]);
+    let ours = sshcert::parse_line(std::fs::read_to_string(dir.join("ed-cert.pub")).unwrap().trim()).unwrap();
+    assert!(list("ed-cert.pub").contains("Valid: forever"));
+    assert_eq!((ours.valid_after.as_str(), ours.valid_before.as_str()), ("always", "forever"));
+    assert!(ours.principals.is_empty());
+}
+
+/// Embedded SCTs read as `openssl x509 -text` prints them.
+#[test]
+fn scts_match_openssl_text() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    let vector = |bytes: &[u8]| [(bytes.len() as u16).to_be_bytes().to_vec(), bytes.to_vec()].concat();
+    // SerializedSCT: version, log id, timestamp, extensions, hash, signature algorithm, signature.
+    let sct = |log: u8, millis: u64, hash: u8, algorithm: u8, signature: &[u8]| {
+        let mut out = vec![0u8];
+        out.extend((0..32).map(|i| log.wrapping_add(i)));
+        out.extend(millis.to_be_bytes());
+        out.extend(vector(&[]));
+        out.extend([hash, algorithm]);
+        out.extend(vector(signature));
+        vector(&out)
+    };
+    let list = [sct(0x10, 1_700_000_000_123, 4, 3, &[0xAB; 70]), sct(0x90, 1_767_225_599_007, 4, 1, &[0xCD; 256])].concat();
+    let list = vector(&list);
+    // The extension value is an OCTET STRING holding the list.
+    let value = yasna::construct_der(|w| w.write_bytes(&list));
+    let extension = format!("1.3.6.1.4.1.11129.2.4.2=DER:{}", hex::encode(value));
+    must(
+        dir,
+        "openssl",
+        &["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "k.pem", "-subj", "/CN=sct.test", "-days", "5", "-addext", &extension, "-out", "c.pem"],
+    );
+    let text = must(dir, "openssl", &["x509", "-in", "c.pem", "-noout", "-text"]);
+    let der = keystore_studio_lib::util::pem_blocks(&std::fs::read_to_string(dir.join("c.pem")).unwrap()).remove(0).der;
+    let certificate = x509::parse_certificate(&der).unwrap();
+    let ext = certificate.extensions.iter().find(|x| x.oid == "1.3.6.1.4.1.11129.2.4.2").unwrap();
+    assert_eq!(ext.scts.len(), text.matches("Signed Certificate Timestamp:").count(), "{text}");
+    assert_eq!(ext.scts.len(), 2);
+    // openssl wraps hex across indented lines.
+    let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    for s in &ext.scts {
+        assert_eq!(s.version, 1);
+        assert!(flat.contains(&format!("LogID:{}", s.log_id)), "{}\n{text}", s.log_id);
+        assert!(flat.contains(&format!("Signature:{}{}", s.signature_algorithm, s.signature)), "{s:?}\n{text}");
+        assert_eq!(s.extensions, "");
+    }
+    // "Nov 14 22:13:20.123 2023 GMT" there.
+    for (ours, theirs) in [(&ext.scts[0].timestamp, "Nov 14 22:13:20.123 2023 GMT"), (&ext.scts[1].timestamp, "Dec 31 23:59:59.007 2025 GMT")] {
+        assert!(text.contains(theirs), "{text}");
+        let time = theirs.split_whitespace().nth(2).unwrap();
+        assert!(ours.contains(time) && ours.contains(theirs.split_whitespace().nth(3).unwrap()), "{ours} {theirs}");
+    }
+}
+
+/// Name constraints, policies, otherName and directory names, must-staple and custom extensions,
+/// read by `openssl x509 -text` and enforced by `openssl verify`.
+#[test]
+fn issuance_extensions_read_and_enforced_by_openssl() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    let root = ops::generate_key_pair(&kp_input("ext-root", "ECDSA", "P-384", true), None).unwrap();
+    let mut ca_input = kp_input("constrained", "ECDSA", "P-256", true);
+    ca_input.path_len = Some(0);
+    ca_input.extra = IssueExtensions {
+        permitted_names: vec!["DNS:corp.example".into(), "IP:10.0.0.0/8".into(), "email:corp.example".into(), "dirName:O=Keystore Studio, C=US".into(), "URI:.corp.example".into()],
+        excluded_names: vec!["DNS:secret.corp.example".into(), "IP:10.9.0.0/16".into()],
+        policies: vec!["1.3.6.1.4.1.99999.1 https://pki.corp.example/cps".into(), "anyPolicy".into()],
+        custom: vec![CustomExtension { oid: "1.3.6.1.4.1.99999.2".into(), critical: false, der_hex: "0c 06 63 75 73 74 6f 6d".into() }],
+        must_staple: false,
+    };
+    let ca = ops::generate_key_pair(&ca_input, Some(&root)).unwrap();
+    let write_pem = |name: &str, entry: &KeystoreEntry| {
+        write(dir, name, entry.certificate_chain[0].pem.as_bytes());
+    };
+    write_pem("root.pem", &root);
+    write_pem("ca.pem", &ca);
+    let text = must(dir, "openssl", &["x509", "-in", "ca.pem", "-noout", "-text"]);
+    for needle in [
+        "X509v3 Name Constraints: critical",
+        "DNS:corp.example",
+        "IP:10.0.0.0/255.0.0.0",
+        "email:corp.example",
+        "DirName:C = US, O = Keystore Studio",
+        "URI:.corp.example",
+        "DNS:secret.corp.example",
+        "IP:10.9.0.0/255.255.0.0",
+        "Policy: 1.3.6.1.4.1.99999.1",
+        "CPS: https://pki.corp.example/cps",
+        "Policy: X509v3 Any Policy",
+        "1.3.6.1.4.1.99999.2",
+        "..custom",
+    ] {
+        assert!(text.contains(needle), "{needle}:\n{text}");
+    }
+    // OpenSSL 3.0 writes a Microsoft UPN as `UPN::value`, later versions as `UPN:value`.
+    let openssl_text = |name: &str| must(dir, "openssl", &["x509", "-in", name, "-noout", "-text"]).replace("UPN::", "UPN:");
+    let parsed = &ca.certificate_chain[0];
+    let value = |oid: &str| parsed.extensions.iter().find(|x| x.oid == oid).unwrap_or_else(|| panic!("{oid}")).value.clone();
+    assert!(value("2.5.29.32").contains("1.3.6.1.4.1.99999.1 (CPS: https://pki.corp.example/cps)"), "{}", value("2.5.29.32"));
+
+    let verify = |name: &str| run(dir, "openssl", &["verify", "-CAfile", "root.pem", "-untrusted", "ca.pem", name]);
+    let leaf = |alias: &str, sans: &[&str], staple: bool| {
+        let mut input = kp_input(alias, "ECDSA", "P-256", false);
+        input.subject_dn = format!("CN={alias}, O=Keystore Studio, C=US");
+        input.sans = sans.iter().map(|s| s.to_string()).collect();
+        input.extra.must_staple = staple;
+        let e = ops::generate_key_pair(&input, Some(&ca)).unwrap();
+        write_pem(&format!("{alias}.pem"), &e);
+        e
+    };
+    let good = leaf("good", &["web.corp.example", "10.1.2.3", "ops@corp.example", "otherName:1.3.6.1.4.1.311.20.2.3;UTF8:alice@corp.example", "dirName:CN=Device 7, O=Keystore Studio, C=US"], true);
+    let text = openssl_text("good.pem");
+    for needle in ["UPN:alice@corp.example", "DirName:/C=US/O=Keystore Studio/CN=Device 7", "DNS:web.corp.example", "TLS Feature", "status_request"] {
+        assert!(text.contains(needle), "{needle}:\n{text}");
+    }
+    let sans = good.certificate_chain[0].sans.join(", ");
+    assert!(sans.contains("othername:1.3.6.1.4.1.311.20.2.3:alice@corp.example") && sans.contains("DirName:"), "{sans}");
+    assert!(good.certificate_chain[0].extensions.iter().any(|x| x.value == "status_request (OCSP must-staple)"));
+    assert!(verify("good.pem").0, "{}", verify("good.pem").1);
+    // Each constraint is enforced by openssl and by this app alike.
+    for (alias, san, needle) in [
+        ("outside", "www.other.example", "permitted subtree violation"),
+        ("excluded", "db.secret.corp.example", "excluded subtree violation"),
+        ("badip", "192.168.1.1", "permitted subtree violation"),
+        ("exip", "10.9.1.1", "excluded subtree violation"),
+        ("badmail", "x@other.example", "permitted subtree violation"),
+        ("baddir", "dirName:CN=x, O=Else, C=US", "permitted subtree violation"),
+    ] {
+        let e = leaf(alias, &[san], false);
+        let (ok, output) = verify(&format!("{alias}.pem"));
+        assert!(!ok && output.contains(needle), "{alias}: {output}");
+        let chain = entry::chain_der(&e).unwrap();
+        let problems = x509::validate_chain(&chain[0], &chain[1..chain.len() - 1], &chain[chain.len() - 1..], None);
+        assert!(!problems.is_empty(), "{alias} passed here");
+    }
+
+    // The same through a CSR, with the extensions set by the issuer.
+    let requester = ops::generate_key_pair(&kp_input("requester", "RSA", "", false), None).unwrap();
+    let csr = ops::generate_csr(
+        &requester,
+        &CsrOptions { subject_dn: Some("CN=req, O=Keystore Studio, C=US".into()), sans: Some(vec!["req.corp.example".into()]), signature_hash: None, challenge_password: None },
+    )
+    .unwrap();
+    let mut input: SignCsrInput = serde_json::from_value(serde_json::json!({
+        "csr_pem": csr.csr_pem, "subject_override": null, "validity_days": 30, "is_ca": false, "path_len": null,
+        "sans": ["upn:bob@corp.example"],
+        "extra": { "policies": ["1.3.6.1.4.1.99999.3"], "must_staple": true, "custom": [{ "oid": "1.3.6.1.4.1.99999.4", "critical": true, "der_hex": "0500" }] }
+    }))
+    .unwrap();
+    let issued = ops::sign_csr(&input, &ca).unwrap();
+    write(dir, "csr.pem", issued.certificate.pem.as_bytes());
+    let text = openssl_text("csr.pem");
+    for needle in ["UPN:bob@corp.example", "Policy: 1.3.6.1.4.1.99999.3", "status_request", "1.3.6.1.4.1.99999.4: critical"] {
+        assert!(text.contains(needle), "{needle}:\n{text}");
+    }
+    // The critical unknown extension makes openssl refuse it, as it should.
+    assert!(verify("csr.pem").1.contains("unhandled critical extension"));
+    // Mistakes are refused, not issued.
+    input.extra.permitted_names = vec!["DNS:corp.example".into()];
+    assert!(ops::sign_csr(&input, &ca).unwrap_err().contains("CA certificate only"));
+    input.extra = IssueExtensions { custom: vec![CustomExtension { oid: "2.5.29.17".into(), critical: false, der_hex: "3000".into() }], ..Default::default() };
+    assert!(ops::sign_csr(&input, &ca).unwrap_err().contains("already set"));
+}
+
+/// A template read off a certificate openssl made issues one whose extensions `openssl x509
+/// -text` prints the same way.
+#[test]
+fn templates_from_openssl_certificates_reissue_the_same_extensions() {
+    if !have("openssl") {
+        eprintln!("skipping: openssl not installed");
+        return;
+    }
+    let d = tmp();
+    let dir = d.path();
+    let ext = "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n\
+        nameConstraints=critical,permitted;DNS:corp.example,permitted;IP:10.0.0.0/255.0.0.0,excluded;DNS:no.corp.example\n\
+        certificatePolicies=1.3.6.1.4.1.99999.1,@pol\ncrlDistributionPoints=URI:http://crl.example/ca.crl\n\
+        authorityInfoAccess=OCSP;URI:http://ocsp.example,caIssuers;URI:http://ca.example/ca.crt\n\
+        1.3.6.1.4.1.99999.7=ASN1:UTF8String:kept\nsubjectKeyIdentifier=hash\n\
+        [pol]\npolicyIdentifier=1.3.6.1.4.1.99999.2\nCPS.1=https://pki.example/cps\n";
+    // The extensions in a section of their own, before the section the policy refers to.
+    write(dir, "ca.cnf", format!("[v3]\n{ext}").as_bytes());
+    must(dir, "openssl", &["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384", "-out", "k.pem"]);
+    must(dir, "openssl", &["req", "-new", "-key", "k.pem", "-subj", "/CN=Source CA/O=Org/OU=PKI/C=US", "-out", "source.csr"]);
+    must(dir, "openssl", &["x509", "-req", "-in", "source.csr", "-signkey", "k.pem", "-days", "1825", "-extfile", "ca.cnf", "-extensions", "v3", "-out", "source.pem"]);
+    let read = templates::from_certificate(&std::fs::read(dir.join("source.pem")).unwrap()).unwrap();
+    let t = &read.template;
+    assert_eq!((t.key.as_str(), t.validity_days, t.is_ca, t.path_len), ("ECDSA:P-384", 1825, true, Some(0)), "{t:?}");
+    assert_eq!((t.organization.as_str(), t.organizational_unit.as_str(), t.country.as_str()), ("Org", "PKI", "US"));
+    assert_eq!(t.extra.permitted_names, ["DNS:corp.example", "IP:10.0.0.0/8"]);
+    assert_eq!(t.extra.policies, ["1.3.6.1.4.1.99999.1", "1.3.6.1.4.1.99999.2 https://pki.example/cps"]);
+    assert_eq!(t.extra.custom.len(), 1, "{t:?} {:?}", read.notes);
+
+    let input: GenerateKeyPairInput = serde_json::from_value(serde_json::json!({
+        "alias": "copy", "algorithm": "ECDSA", "key_size": 0, "curve": "P-384", "signature_hash": null,
+        "subject_dn": "CN=Source CA, OU=PKI, O=Org, C=US", "validity_days": t.validity_days, "is_ca": t.is_ca, "path_len": t.path_len,
+        "key_usage": t.key_usage, "extended_key_usage": t.extended_key_usage, "labels": [],
+        "crl_distribution_points": t.crl_distribution_points, "ocsp_urls": t.ocsp_urls, "ca_issuer_urls": t.ca_issuer_urls,
+        "extra": t.extra,
+    }))
+    .unwrap();
+    let copy = ops::generate_key_pair(&input, None).unwrap();
+    write(dir, "copy.pem", copy.certificate_chain[0].pem.as_bytes());
+    // Every extension block of the source, apart from the key identifiers, in the copy's text.
+    let blocks = |file: &str| -> Vec<String> {
+        let text = must(dir, "openssl", &["x509", "-in", file, "-noout", "-text"]);
+        let start = text.find("X509v3 extensions:").unwrap();
+        let end = text[start..].find("Signature Algorithm").unwrap() + start;
+        let mut out: Vec<String> = Vec::new();
+        for line in text[start..end].lines().skip(1) {
+            let indent = line.len() - line.trim_start().len();
+            if indent <= 12 {
+                out.push(line.trim().to_string());
+            } else if let Some(last) = out.last_mut() {
+                last.push('\n');
+                last.push_str(line.trim());
+            }
+        }
+        out.retain(|b| !b.contains("Key Identifier"));
+        out.sort();
+        out
+    };
+    assert_eq!(blocks("copy.pem"), blocks("source.pem"));
 }

@@ -18,11 +18,14 @@ const ENGINE = [
   "PKCS#12 reader/writer (PBES2/AES, legacy 3DES/RC2, SHA-1/SHA-2/PBMAC1 MACs, Java secret keys)",
   "JKS and JCEKS reader/writer (keytool compatible, incl. sealed secret keys)",
   "Bouncy Castle BKS, UBER and BCFKS reader/writer, checked byte for byte against files Bouncy Castle wrote",
-  "OpenSSH private keys (every ssh-keygen cipher), SSH2 and OpenSSH public keys, JWK",
+  "OpenSSH private keys (every ssh-keygen cipher), SSH2 and OpenSSH public keys, PuTTY .ppk keys (version 2 and 3), JWK",
   "X.509 certificates, PKCS#10 CSRs and v2 CRLs built and signed with your keys",
-  "RSA (rsa), ECDSA P-256/384/521 (RustCrypto), Ed25519 (ed25519-dalek)",
-  "CMS/PKCS#7 SignedData, JAR signing, RFC 3161 timestamps, JWS/JWT",
+  "RSA PKCS#1 v1.5 and PSS (rsa), ECDSA P-256/384/521 and secp256k1 (RustCrypto), Ed25519 and X25519 (dalek), DSA (RustCrypto)",
+  "CMS/PKCS#7 signing and encryption (SignedData, EnvelopedData, AuthEnvelopedData), JAR signing, RFC 3161 timestamps, JWS/JWT",
   "TLS inspection with rustls against the system trust store",
+  "APK (v1, v2, v3, v3.1) and Authenticode signature verification",
+  "ML-DSA and SLH-DSA signature verification, experimental (fips204, fips205)",
+  "Local weak-key checks: ROCA, close RSA primes (Fermat), small factors",
   "Vault: Argon2id + AES-256-GCM",
 ];
 
@@ -460,7 +463,7 @@ export const SettingsView: React.FC = () => {
             </WideCard>
 
             <WideCard className="border-danger/30">
-              <CardHeader title="Reset app data" subtitle="Deletes workspaces, labels, the Certificates list, recent files and settings. Keystore and certificate files and the vault are not touched." icon={RotateCcw} />
+              <CardHeader title="Reset app data" subtitle="Deletes workspaces, labels, the Certificates list, recent files, issuance templates, saved endpoints and settings (including your crt.sh permission). Keystore and certificate files and the vault are not touched." icon={RotateCcw} />
               <div>
                 <Button
                   variant="danger"
@@ -468,7 +471,7 @@ export const SettingsView: React.FC = () => {
                   onClick={async () => {
                     const ok = await confirm({
                       title: "Reset Keystore Studio data?",
-                      message: "Deletes workspaces, labels, the Certificates list, recent files and settings. Keystore and certificate files and the vault are not touched.",
+                      message: "Deletes workspaces, labels, the Certificates list, recent files, issuance templates, saved endpoints and settings. Keystore and certificate files and the vault are not touched.",
                       confirmLabel: "Reset",
                       danger: true,
                     });
@@ -515,7 +518,7 @@ export const SettingsView: React.FC = () => {
                   </li>
                 ))}
               </ul>
-              <p className="text-[12px] text-faint">Not supported: hardware tokens (PKCS#11), operating system certificate stores, PuTTY .ppk keys.</p>
+              <p className="text-[12px] text-faint">Not supported: hardware tokens (PKCS#11), changing operating system certificate stores (they are read only).</p>
             </WideCard>
             <WideCard>
               <CardHeader title="Privacy policy" subtitle="What Keystore Studio keeps, and what leaves your computer." icon={EyeOff} />

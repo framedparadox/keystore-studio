@@ -1,6 +1,7 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import { KEYSTORE_FORMATS, type KeystoreEntry, type OpenKeystore } from "../types/crypto";
-import { daysUntilExpiry, entryHealth, entryMix, expiryStatus, findingsFor, formatDuration, plural, setThresholds, summarize } from "./metrics";
+import type { CertificateTreeRow } from "./certificates";
+import { algorithmMix, daysUntilExpiry, entryHealth, entryMix, expiryStatus, findingsFor, formatDuration, plural, publicTlsLifetimeCap, setThresholds, summarize } from "./metrics";
 import {
   aliasTaken,
   byTypeThenAlias,
@@ -11,11 +12,13 @@ import {
   entryKey,
   entryMatches,
   entryTypeName,
+  EXPORT_TARGETS,
   findIssuingCa,
   FORMAT_EXTENSION,
   FORMAT_GROUPS,
   isCaEntry,
   isKeyLocked,
+  keySizeLabel,
   keyPasswordMatches,
   lockState,
   normalizeEntries,
@@ -27,7 +30,9 @@ import {
   uniqueAlias,
 } from "./keystore";
 import { CERT_OUTPUTS, CONVERTERS, KEY_OUTPUTS, PUBLIC_OUTPUTS, cliHint, outputName, shellQuote } from "./convert";
+import { certificateRole, claimsSelfSigned } from "./keystore";
 import { csvField } from "./csv";
+import { importCrl } from "./crl";
 import { diffEntries } from "./diff";
 import { classifyError } from "./api";
 import { isThemePreference, resolveTheme } from "./theme";
@@ -46,6 +51,11 @@ import {
   persistCertificates,
   shortFingerprint,
   toOpenCertificates,
+  candidateIssuers,
+  certificateTree,
+  extensionItems,
+  isIssuerOf,
+  issuerChain,
 } from "./certificates";
 
 const DAY = 86_400;
@@ -403,11 +413,14 @@ describe("entry listing", () => {
     expect(entryMatches(e, "nope")).toBe(false);
   });
 
-  it("names CA certificates apart from other trusted certificates", () => {
+  it("names root and intermediate certificates apart from other trusted certificates", () => {
     const anchor = entry("root", { entry_type: "TrustedCertificate" });
     expect(entryTypeName(anchor)).toBe("Trusted certificate");
     anchor.certificate_chain[0].is_ca = true;
-    expect(entryTypeName(anchor)).toBe("CA certificate");
+    anchor.certificate_chain[0].self_signed = true;
+    expect(entryTypeName(anchor)).toBe("Root certificate");
+    anchor.certificate_chain[0].self_signed = false;
+    expect(entryTypeName(anchor)).toBe("Intermediate certificate");
     expect(entryTypeName(entry("k"))).toBe("Key pair");
   });
 });
@@ -421,12 +434,12 @@ describe("conversion catalog", () => {
 
   it("offers exactly the targets the engine accepts", () => {
     // Mirrors CERT_TARGETS, KEY_TARGETS and PUBLIC_TARGETS in src-tauri/src/convert.rs.
-    expect(CERT_OUTPUTS.map((t) => t.value).sort()).toEqual(["der", "pem", "pkcs7_der", "pkcs7_pem", "pkipath"]);
-    expect(KEY_OUTPUTS.map((t) => t.value).sort()).toEqual(["jwk", "openssh", "pkcs8_der", "pkcs8_encrypted_3des_pem", "pkcs8_encrypted_der", "pkcs8_encrypted_pem", "pkcs8_pem", "traditional_der", "traditional_pem"]);
+    expect(CERT_OUTPUTS.map((t) => t.value).sort()).toEqual(["der", "pem", "pkcs7_der", "pkcs7_pem", "pkipath", "text"]);
+    expect(KEY_OUTPUTS.map((t) => t.value).sort()).toEqual(["jwk", "openssh", "pkcs8_der", "pkcs8_encrypted_3des_pem", "pkcs8_encrypted_der", "pkcs8_encrypted_pem", "pkcs8_pem", "ppk", "ppk2", "pvk", "traditional_der", "traditional_pem"]);
     expect(PUBLIC_OUTPUTS.map((t) => t.value).sort()).toEqual(["der", "jwk", "openssh", "pem", "pkcs1_pem", "ssh2"]);
     expect(KEY_OUTPUTS.every((t) => t.sensitive)).toBe(true);
     expect(KEY_OUTPUTS.filter((t) => t.needsPassword).map((t) => t.value)).toEqual(["pkcs8_encrypted_pem", "pkcs8_encrypted_3des_pem", "pkcs8_encrypted_der"]);
-    expect(KEY_OUTPUTS.filter((t) => t.optionalPassword).map((t) => t.value)).toEqual(["openssh"]);
+    expect(KEY_OUTPUTS.filter((t) => t.optionalPassword).map((t) => t.value)).toEqual(["openssh", "ppk", "ppk2", "pvk"]);
   });
 
   it("gives keytool the Bouncy Castle provider only when a Bouncy Castle format is involved", () => {
@@ -728,5 +741,158 @@ describe("platform", () => {
     expect(shortcutLabel("Ctrl+`", "macos")).toBe("⌃`");
     expect(shortcutLabel("Ctrl K", "macos")).toBe("⌘K");
     expect(shortcutLabel("Ctrl+Shift+Z", "windows")).toBe("Ctrl+Shift+Z");
+  });
+});
+
+describe("certificate trees and chains", () => {
+  const origin = { path: "/certs/bundle.pem", source: "bundle.pem", openedAt: "2026-11-27T00:00:00Z" };
+  /** A trusted-certificate entry `name` issued by `issuer` (itself when omitted), with key ids. */
+  const node = (name: string, issuer = name, fp = name) => {
+    const e = entry(name, { entry_type: "TrustedCertificate", sha256_fingerprint: fp, selfSigned: issuer === name });
+    const c = e.certificate_chain[0];
+    Object.assign(c, { subject: `CN=${name}`, issuer: `CN=${issuer}`, sha256_fingerprint: fp, subject_key_id: `${name}-ski`, authority_key_id: `keyid:${issuer}-ski`, is_ca: name !== "leaf" });
+    return e;
+  };
+  const hex = (s: string) => [...s].map((ch) => ch.charCodeAt(0).toString(16)).join("");
+  // Key ids are compared as hex, so give them hex spellings.
+  const withHexIds = (e: KeystoreEntry) => {
+    const c = e.certificate_chain[0];
+    c.subject_key_id = hex(c.subject_key_id ?? "");
+    c.authority_key_id = `keyid:${hex((c.authority_key_id ?? "").replace("keyid:", ""))}`;
+    return e;
+  };
+
+  it("shows a bundle as its leaf, and the tree leaf → intermediate → root when expanded", () => {
+    // The engine lists a chain leaf first; put the root first to show the leaf is found, not assumed.
+    const bundle = toOpenCertificates([node("root"), node("leaf", "inter"), node("inter", "root")].map(withHexIds), origin);
+    const lone = toOpenCertificates([withHexIds(node("other"))], { ...origin, path: "/certs/other.pem", source: "other.pem" });
+    const subject = (r: CertificateTreeRow) => r.cert.entry.certificate_chain[0].subject;
+    const collapsed = certificateTree([...bundle, ...lone]);
+    expect(collapsed.map((r) => [subject(r), r.depth, r.expandable, r.expanded])).toEqual([
+      ["CN=leaf", 0, true, false],
+      ["CN=other", 0, false, false],
+    ]);
+    const open = certificateTree([...bundle, ...lone], new Set([collapsed[0].group]));
+    expect(open.map((r) => [subject(r), r.depth, r.groupSize])).toEqual([
+      ["CN=leaf", 0, 3],
+      ["CN=inter", 1, 3],
+      ["CN=root", 2, 3],
+      ["CN=other", 0, 1],
+    ]);
+    expect(certificateTree([...bundle, ...lone], true)).toHaveLength(4);
+    expect(open[3].group).not.toBe(open[0].group);
+  });
+
+  it("finds a certificate's issuers among what is open, and stops at a missing one", () => {
+    const [leaf, inter, root] = [node("leaf", "inter"), node("inter", "root"), node("root")].map((e) => withHexIds(e).certificate_chain[0]);
+    expect(issuerChain(leaf, [root, inter, leaf]).map((c) => c.subject)).toEqual(["CN=inter", "CN=root"]);
+    expect(issuerChain(leaf, [root])).toEqual([]);
+    // Same name, another key: not the issuer.
+    const impostor = { ...inter, sha256_fingerprint: "x", subject_key_id: "ff" };
+    expect(isIssuerOf(impostor, leaf)).toBe(false);
+  });
+
+  it("splits extension values into items without breaking directory names", () => {
+    expect(extensionItems("2.5.29.17", "DNS:a.example, DirName:CN=x, O=y, IP:10.0.0.1")).toEqual(["DNS:a.example", "DirName:CN=x, O=y", "IP:10.0.0.1"]);
+    expect(extensionItems("2.5.29.15", "Digital Signature, Key Encipherment")).toEqual(["Digital Signature", "Key Encipherment"]);
+    expect(extensionItems("2.5.29.19", "CA:TRUE, pathlen:0")).toEqual(["CA", "Path length 0"]);
+    expect(extensionItems("1.3.6.1.5.5.7.1.1", "OCSP - URI:http://o.example, CA Issuers - URI:http://c.example/ca.crt")).toHaveLength(2);
+    expect(extensionItems("1.2.3", "AB:CD")).toEqual(["AB:CD"]);
+  });
+});
+
+describe("public TLS lifetime limit", () => {
+  const at = (iso: string) => Date.parse(iso) / 1000;
+  const server = (issued: string, days: number, sct = false) => {
+    const e = entry("web", { selfSigned: false });
+    const leaf = e.certificate_chain[0];
+    leaf.not_before = at(issued);
+    leaf.not_after = leaf.not_before + days * DAY;
+    if (sct) leaf.extensions = [{ oid: "1.3.6.1.4.1.11129.2.4.2", name: "SCT List", critical: false, value: "2" }];
+    return findingsFor(e).filter((f) => f.title === "Long server lifetime" || f.title === "Exceeds public TLS lifetime");
+  };
+
+  it("depends on the date of issue", () => {
+    expect(
+      ["2020-09-01T00:00:00Z", "2026-03-14T23:59:59Z", "2026-03-15T00:00:00Z", "2027-03-14T23:59:59Z", "2027-03-15T00:00:00Z", "2029-03-14T23:59:59Z", "2029-03-15T00:00:00Z"].map((d) => publicTlsLifetimeCap(at(d)))
+    ).toEqual([398, 398, 200, 200, 100, 100, 47]);
+    expect(server("2026-03-14T00:00:00Z", 398)).toEqual([]);
+    expect(server("2026-03-15T00:00:00Z", 200)).toEqual([]);
+    expect(server("2026-03-15T00:00:00Z", 201)).toHaveLength(1);
+    expect(server("2027-04-01T00:00:00Z", 101)[0].detail).toContain("at most 100 days");
+    expect(server("2029-04-01T00:00:00Z", 48)[0].detail).toContain("at most 47 days");
+  });
+
+  it("does not present a private CA's certificate as a violation", () => {
+    const [privateCa] = server("2026-06-01T00:00:00Z", 365);
+    expect(privateCa).toMatchObject({ severity: "low", title: "Long server lifetime" });
+    expect(privateCa.detail).toContain("does not apply to certificates from a private CA");
+    // Certificate Transparency timestamps mark a publicly issued certificate.
+    expect(server("2026-06-01T00:00:00Z", 365, true)[0]).toMatchObject({ severity: "medium", title: "Exceeds public TLS lifetime" });
+    const selfSigned = entry("self");
+    selfSigned.certificate_chain[0].not_after = now() + 3000 * DAY;
+    expect(findingsFor(selfSigned).some((f) => f.title === "Long server lifetime")).toBe(false);
+  });
+});
+
+describe("CRL import and issuer candidates", () => {
+  const crl = (signature_valid: boolean | null, crl_number: string) =>
+    ({ issuer: "CN=Other", signature_valid, crl_number, revoked_entries: [{ serial_number: "0A", revocation_date: "2026-01-01", reason: "superseded" }] }) as unknown as Parameters<typeof importCrl>[0];
+
+  it("refuses another CA's CRL and never lowers the CRL number", () => {
+    for (const unverified of [false, null]) expect(importCrl(crl(unverified, "3"), "my-ca", 9)).toMatchObject({ error: expect.stringContaining("not signed by my-ca") });
+    expect(importCrl(crl(true, "3"), "my-ca", 9)).toMatchObject({ next: 9 });
+    expect(importCrl(crl(true, "12"), "my-ca", 9)).toMatchObject({ next: 13 });
+  });
+
+  it("gathers every certificate that could be above, including two of the same name", () => {
+    const cert = (id: string, subject: string, issuer: string) => ({ sha256_fingerprint: id, subject, issuer }) as unknown as Parameters<typeof candidateIssuers>[0];
+    const leaf = cert("l", "leaf", "int");
+    const pool = [cert("r1", "root", "root"), cert("r2", "root", "root"), cert("i", "int", "root"), cert("x", "other", "root"), leaf];
+    expect(candidateIssuers(leaf, pool).map((c) => c.sha256_fingerprint)).toEqual(["i", "r1", "r2"]);
+  });
+});
+
+describe("new key types and PuTTY exports", () => {
+  it("offers .ppk exports for key pairs only, with an optional passphrase", () => {
+    const ppk = EXPORT_TARGETS.filter((t) => t.id.startsWith("private_ppk"));
+    expect(ppk.map((t) => [t.id, t.ext, t.optionalPassword, t.sensitive, t.appliesTo.join()])).toEqual([
+      ["private_ppk", "ppk", true, true, "KeyPair"],
+      ["private_ppk2", "ppk", true, true, "KeyPair"],
+    ]);
+  });
+
+  it("gives an X25519 certificate keyAgreement and nothing else", () => {
+    for (const profile of ["server", "client", "codesign", "ca"] as const) {
+      expect(profileUsages(profile, "X25519")).toEqual({ isCa: false, ku: ["keyAgreement"], eku: [] });
+    }
+  });
+});
+
+describe("keySizeLabel", () => {
+  it("measures post-quantum keys in bytes", () => {
+    expect([keySizeLabel("RSA", 2048), keySizeLabel("ML-DSA-65", 15616), keySizeLabel("SLH-DSA-SHA2-128s", 256), keySizeLabel("DSA", 0)]).toEqual(["2048-bit", "1952-byte key", "32-byte key", ""]);
+  });
+});
+
+describe("stored passwords", () => {
+  const stored = { entry_type: "SecretKey", locked: false, algorithm: "PBEWithMD5AndDES" };
+
+  it("are said to be unwritable to BCFKS before a file is chosen", () => {
+    expect(saveProblems([stored], "PKCS12", "BCFKS").join(" ")).toContain("cannot store password entries");
+    for (const f of ["PKCS12", "JCEKS", "BKS", "UBER"] as const) expect(saveProblems([stored], "PKCS12", f)).toEqual([]);
+  });
+
+  it("are counted as passwords, not as a cipher family", () => {
+    expect(algorithmMix([stored as unknown as KeystoreEntry]).map((b) => b.label)).toEqual(["Password"]);
+  });
+});
+
+describe("self-signed labels", () => {
+  it("covers a certificate whose own signature cannot be computed, without calling it verified", () => {
+    const ed448 = { is_ca: true, self_signed: false, self_signature_unverified: true };
+    expect(claimsSelfSigned(ed448)).toBe(true);
+    expect(certificateRole(ed448)).toBe("root");
+    expect(claimsSelfSigned({ self_signed: false })).toBe(false);
   });
 });

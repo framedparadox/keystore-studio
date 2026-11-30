@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs every fuzz target for a time box and fails on the first crash.
 #
-#   ./src-tauri/fuzz/run-all.sh          # 60 seconds per target (what CI does)
+#   ./src-tauri/fuzz/run-all.sh          # 60 seconds per target
 #   ./src-tauri/fuzz/run-all.sh 600      # 10 minutes per target
 #
 # Needs nightly Rust and cargo-fuzz:
@@ -21,7 +21,7 @@ if ! command -v cargo-fuzz >/dev/null 2>&1; then
 fi
 
 status=0
-for target in examine keystore x509 cms keys; do
+for target in examine keystore x509 cms keys asn1 jarverify; do
   echo "::group::fuzz $target (${seconds}s)"
   if ! cargo +nightly fuzz run "$target" -- -max_total_time="$seconds" -rss_limit_mb=4096; then
     echo "FAILED: $target — see fuzz/artifacts/$target for the input" >&2

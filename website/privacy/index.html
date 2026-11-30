@@ -6,7 +6,7 @@
     <title>Privacy — Keystore Studio</title>
     <meta
       name="description"
-      content="Keystore Studio has no accounts and no telemetry. Keystore contents and passwords stay in memory; the only network requests are the TLS inspections, connection tests, timestamp requests and revocation checks you start."
+      content="Keystore Studio has no accounts and no telemetry. What it keeps on your computer, and every network request it makes, all of them started by you."
     />
     <meta name="theme-color" content="#fbfbfd" />
     <meta name="color-scheme" content="light dark" />
@@ -20,7 +20,7 @@
     <meta property="og:title" content="Privacy — Keystore Studio" />
     <meta
       property="og:description"
-      content="No accounts, no telemetry. What Keystore Studio keeps in memory, what it writes to disk, and the only four kinds of network request it makes."
+      content="No accounts, no telemetry. What Keystore Studio keeps in memory, what it writes to disk, and every kind of network request it makes."
     />
     <meta property="og:image" content="https://keystore-studio.app/assets/img/og.png" />
     <meta property="og:image:width" content="1200" />
@@ -84,13 +84,18 @@
             <h1 class="display-l reveal" style="--i: 1">Your keys never leave your computer.</h1>
             <p class="lede reveal" style="--i: 2">
               Keystore Studio has <strong>no accounts, no analytics, no advertising, no crash reporting and no
-              automatic update checks.</strong> Here is exactly what it keeps, where, and when it talks to the network.
+              automatic update checks.</strong> It collects no personal data, and your keystores, private keys and
+              passwords never leave your computer. Here is what it keeps, where, and when it talks to the network.
+            </p>
+            <p class="small reveal" style="--i: 3">
+              This page covers version 1.0.1, which is not yet released. Items marked <span class="ver">1.0.1</span> do not exist in the
+              1.0.0 download. Last updated 28 November 2026.
             </p>
           </div>
           <div class="promise-grid">
             <div class="promise reveal" style="--i: 2"><span class="promise-v">0</span><p>accounts, sign-ins or licence servers</p></div>
             <div class="promise reveal" style="--i: 3"><span class="promise-v">0</span><p>telemetry, analytics or crash reports</p></div>
-            <div class="promise reveal" style="--i: 4"><span class="promise-v">4</span><p>kinds of network request, each one started by you</p></div>
+            <div class="promise reveal" style="--i: 4"><span class="promise-v">8</span><p>kinds of network request, each started by you (4 in version 1.0.0)</p></div>
             <div class="promise reveal" style="--i: 5"><span class="promise-v">RAM</span><p>is where keystore contents and passwords live</p></div>
           </div>
         </div>
@@ -129,14 +134,19 @@
               <li>Update checks</li>
               <li>Advertising</li>
             </ul>
-            <p>The app reads and writes only the files you open, save or export.</p>
+            <p>The app reads and writes only the files you open, save or export, and its own app data folder.</p>
+            <p>
+              <span class="ver">1.0.1</span> <b>Toolbox → Operating system certificate stores</b> reads a store's certificates
+              when you open it, and notes whether the system holds a private key for them. It never reads or exports a
+              private key, changes nothing, and keeps nothing.
+            </p>
           </section>
 
           <section id="memory" aria-labelledby="h-memory">
             <h2 id="h-memory"><span class="sec-n">02</span>What stays in memory.</h2>
             <p>
-              <strong>Keystore contents and passwords are held in memory only.</strong> They reach disk solely in the
-              keystore files you save. Passwords you don't store in the vault are forgotten when the app quits.
+              <strong>Keystore passwords you don't save in the vault are held in memory only</strong> while the app runs.
+              Keystore contents reach disk only in the files you save or export.
             </p>
             <p>
               Saves are written atomically, then read back to verify them before they replace the original. Edits
@@ -147,12 +157,14 @@
           <section id="disk" aria-labelledby="h-disk">
             <h2 id="h-disk"><span class="sec-n">03</span>What's written to disk.</h2>
             <p>
-              The app keeps its own session state in an app data folder. <strong>No key material is stored there.</strong>
-              It holds:
+              The app keeps its own session state in an app data folder. <strong>No keys or passwords are stored there
+              outside the encrypted vault.</strong> It holds:
             </p>
             <ul class="list">
-              <li>Settings, workspaces, labels, and the paths of recent and open files.</li>
+              <li>Settings, workspaces (a folder workspace includes its folder path), labels, and the paths of recent and open files.</li>
               <li>The certificates listed on the Certificates page (public certificates only).</li>
+              <li><span class="ver">1.0.1</span> Your issuance templates: certificate settings, which can include names such as domains and URLs, but no keys or passwords.</li>
+              <li><span class="ver">1.0.1</span> The list of servers you save for expiry checks (host, port and STARTTLS protocol; results are not saved), and whether you allowed Certificate Transparency search.</li>
               <li>The vault, if you set one up: remembered keystore passwords, encrypted (see below).</li>
               <li>
                 A record of the certificates you issue as a CA (serial number, subject, key identifiers and expiry
@@ -170,6 +182,10 @@
                 </tbody>
               </table>
             </div>
+            <p>
+              A folder workspace reads the files in the folder you add and its subfolders to find keystores and
+              certificates, and saves the folder's path. It changes nothing in the folder.
+            </p>
             <p>
               Set the environment variable <code>KEYSTORE_STUDIO_DATA_DIR</code> to keep this state somewhere else. A
               data folder left by the app under its former name, <code>xkeystore</code>, is moved to the new location on
@@ -199,16 +215,16 @@
           <section id="network" aria-labelledby="h-network">
             <h2 id="h-network"><span class="sec-n">05</span>Network requests.</h2>
             <p>
-              Keystore Studio makes network requests in exactly four situations, and only when you start them.
-              It makes no others.
+              Keystore Studio contacts the network only when you start one of these actions. It makes no other network
+              requests.
             </p>
             <ul class="net-list">
               <li class="net-item">
                 <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-tls" /></svg></span>
                 <div>
                   <h3>Inspecting a TLS server</h3>
-                  <p>In Examine, the app connects to the host and port you enter and performs a TLS handshake, the same way a browser or <code>openssl s_client</code> would, to show the protocol, cipher, chain and trust verdict.</p>
-                  <div class="net-meta"><span>To the server you name</span><span>When you start an inspection</span></div>
+                  <p>In Examine, the app connects to the host and port, or address, you enter, the same way a browser or <code>openssl s_client</code> would. In 1.0.1, with STARTTLS it first sends the few protocol commands that start TLS, never a user name or password. A client certificate is sent only when you choose one for that connection and the server asks for it; it identifies you to that server.</p>
+                  <div class="net-meta"><span>To the server you name</span><span>When you inspect, or resolve its name</span></div>
                 </div>
               </li>
               <li class="net-item">
@@ -222,17 +238,49 @@
               <li class="net-item">
                 <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-clock" /></svg></span>
                 <div>
-                  <h3>Requesting an RFC 3161 timestamp</h3>
-                  <p>When you turn on trusted timestamps for CMS or JAR signatures, the app sends a <strong>hash</strong> of what you signed to the timestamp authority you chose, with the app name and version as the user agent. The content itself and your keys are not sent.</p>
-                  <div class="net-meta"><span>To the TSA you configure</span><span>Only when timestamps are on</span></div>
+                  <h3>Checking saved endpoints <span class="ver">1.0.1</span></h3>
+                  <p>Each server on your list is contacted as an inspection would be, without any client certificate. Nothing is checked on a schedule or in the background.</p>
+                  <div class="net-meta"><span>To the servers on your list</span><span>When you press Check all or check one</span></div>
+                </div>
+              </li>
+              <li class="net-item">
+                <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-term" /></svg></span>
+                <div>
+                  <h3>Scanning a TLS configuration <span class="ver">1.0.1</span></h3>
+                  <p>Many connections, one at a time, to the single server you entered, each sending a TLS hello (with the server name) and reading the reply. Nothing about you or your keys is sent, and results are not saved.</p>
+                  <div class="net-meta"><span>To the one server you name</span><span>When you press Start scan</span></div>
+                </div>
+              </li>
+              <li class="net-item">
+                <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-tls" /></svg></span>
+                <div>
+                  <h3>Fetching missing intermediate certificates <span class="ver">1.0.1</span></h3>
+                  <p>The app downloads from the addresses written in the certificates (usually the CA's web server), which shows that CA that someone at your address is looking at them. The app name and version are sent as the user agent.</p>
+                  <div class="net-meta"><span>To the CA addresses listed first</span><span>When you press Fetch</span></div>
+                </div>
+              </li>
+              <li class="net-item">
+                <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-shield" /></svg></span>
+                <div>
+                  <h3>Searching Certificate Transparency logs <span class="ver">1.0.1</span></h3>
+                  <p>Off until you allow it. Each search sends the domain you type, with the app name and version as the user agent, to crt.sh, a third-party service run by Sectigo, which also sees your IP address. Opening a result on crt.sh happens in your browser. Results are not saved.</p>
+                  <div class="net-meta"><span>To crt.sh</span><span>Only after you allow it, per search</span></div>
                 </div>
               </li>
               <li class="net-item">
                 <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-shield" /></svg></span>
                 <div>
                   <h3>Checking revocation online</h3>
-                  <p>When you click <strong>Check revocation (OCSP)</strong> on a certificate chain, or tick <strong>Also check revocation online</strong> when validating one, the app asks the certificate's OCSP responder or downloads its CRL. That tells the CA which certificate is being checked (its serial number, for OCSP); your keys are not sent.</p>
+                  <p>When you press <strong>Check revocation (OCSP)</strong>, or tick the revocation option when validating a chain, the app asks the OCSP responder named in the certificate, or downloads its CRL. In 1.0.1, <strong>Check</strong> and <strong>Check all</strong> in a certificate's Verify panel contact every OCSP responder and download every CRL each certificate names. An OCSP request carries the certificate's serial number and hashes of its issuer's name and key; a CRL download shows that someone at your address is checking certificates of that CA. Keys and passwords are not sent.</p>
                   <div class="net-meta"><span>To the CA's OCSP or CRL server</span><span>Only when you ask</span></div>
+                </div>
+              </li>
+              <li class="net-item">
+                <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-clock" /></svg></span>
+                <div>
+                  <h3>Requesting an RFC 3161 timestamp</h3>
+                  <p>When you turn on trusted timestamps for CMS or JAR signatures, the app sends a <strong>hash</strong> of what you signed to the timestamp authority you chose, with the app name and version as the user agent. The content itself and your keys are not sent.</p>
+                  <div class="net-meta"><span>To the TSA you configure</span><span>Only when timestamps are on</span></div>
                 </div>
               </li>
             </ul>
@@ -244,9 +292,10 @@
               </p>
             </div>
             <p>
-              Servers, timestamp authorities and CAs you contact handle those requests under their own privacy policies.
+              The services you contact handle those requests under their own privacy policies.
               On Windows, if WebView2 is missing, setup installs it: the published setup includes a copy, and a
-              setup you build yourself downloads it from Microsoft. The app itself never does.
+              setup you build yourself downloads it from Microsoft. The <span class="ver">1.0.1</span> command line tool
+              <code>kstudio</code> contacts a server only when you give it one to check.
             </p>
           </section>
 
@@ -273,13 +322,13 @@
             </code>
             <h3>Fuzzed parsers</h3>
             <p>
-              Every parser is fed malformed input in the test suite (truncations, bit flips, forged length headers of
-              real keystores, deep nesting) and must return an error rather than crash. Coverage-guided fuzz targets
-              run as a smoke test in CI.
+              The test suite feeds the parsers malformed input (truncations, bit flips, forged length headers of real
+              keystores, deep nesting) and expects an error rather than a crash. Coverage-guided fuzz targets cover
+              several parsers.
             </p>
             <h3>Dependency checks</h3>
             <p>
-              <code>cargo deny</code> checks every Rust dependency for security advisories, licences and sources in CI.
+              <code>cargo deny</code> checks the Rust dependencies for security advisories, licences and sources in the project's CI.
             </p>
             <h3>Every crypto operation is local</h3>
             <p>
@@ -291,7 +340,7 @@
           <section id="control" aria-labelledby="h-control">
             <h2 id="h-control"><span class="sec-n">08</span>Your control.</h2>
             <ul class="list">
-              <li><b>Settings → Data → Reset app data</b> clears settings, workspaces, labels, recent files and the Certificates list.</li>
+              <li><b>Settings → Data → Reset app data</b> clears settings, workspaces, labels, recent files and the Certificates list, and in <span class="ver">1.0.1</span> issuance templates and saved endpoints.</li>
               <li><b>Records of issued certificates</b> are deleted one by one in CA &amp; Signing.</li>
               <li><b>Resetting the vault</b> on the Vault page deletes the remembered passwords.</li>
               <li><b>Deleting the data folder</b> removes everything Keystore Studio keeps. Uninstalling the app leaves it in place.</li>
@@ -321,9 +370,8 @@
           <section id="contact" aria-labelledby="h-contact">
             <h2 id="h-contact"><span class="sec-n">10</span>Questions.</h2>
             <p>
-              Keystore Studio is open source, so you can check every statement on this page against the code. The app's
-              own privacy policy, in Settings, changes in the same release as any code that changes what it stores or
-              sends.
+              Keystore Studio is open source, so you can check every statement on this page against the code. A change to
+              the policy ships with the app version that makes it and is shown in the app under Settings → About.
             </p>
             <p>
               Questions or concerns:
@@ -389,7 +437,7 @@
           </div>
         </div>
         <div class="footer-bottom">
-          <span>© <span data-year>2026</span> Keystore Studio contributors. Released under the MIT License.</span>
+          <span>© <span data-year>2026</span> <a href="https://ajaykontham.com/" rel="noopener">Ajay Kontham</a>. Released under the MIT License.</span>
           <span>Java is a trademark of Oracle. OpenSSL is a trademark of the OpenSSL Software Foundation. Keystore Studio is not affiliated with either.</span>
         </div>
       </div>

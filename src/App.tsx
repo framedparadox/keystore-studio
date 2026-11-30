@@ -17,6 +17,7 @@ import { CaSigningView } from "./views/CaSigningView";
 import { ConvertView } from "./views/ConvertView";
 import { ScannerView } from "./views/ScannerView";
 import { VaultView } from "./views/VaultView";
+import { ToolboxView } from "./views/ToolboxView";
 import { SettingsView } from "./views/SettingsView";
 import type { TabType } from "./types/crypto";
 import { api } from "./lib/api";
@@ -125,6 +126,7 @@ const Shell: React.FC = () => {
             {store.tab === "examine" && <ExamineView />}
             {store.tab === "ca_signing" && <CaSigningView />}
             {store.tab === "convert" && <ConvertView />}
+            {store.tab === "toolbox" && <ToolboxView />}
             {store.tab === "scanner" && <ScannerView />}
             {store.tab === "vault" && <VaultView />}
             {store.tab === "settings" && <SettingsView />}

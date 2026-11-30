@@ -354,7 +354,7 @@ pub fn encode_private_key(key: &PrivateKey, comment: &str, password: Option<&str
             ssh_string(&mut private, public.as_bytes());
             ssh_string(&mut private, &[k.to_bytes().as_slice(), public.as_bytes()].concat());
         }
-        PrivateKey::Opaque { .. } => unreachable!("openssh_public_blob refused it"),
+        PrivateKey::K256(_) | PrivateKey::Opaque { .. } => unreachable!("openssh_public_blob refused it"),
     }
     ssh_string(&mut private, comment.trim().replace(['\r', '\n'], " ").as_bytes());
     let (cipher, block) = if password.is_some() { ("aes256-ctr", 16) } else { ("none", 8) };

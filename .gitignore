@@ -13,3 +13,8 @@ src-tauri/fuzz/corpus/
 
 .claude_launch_tmp
 mockups/*
+docs/*
+
+# docs/ stays local, except the screenshots README.md links to.
+!docs/screenshots/
+temp/*

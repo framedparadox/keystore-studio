@@ -71,7 +71,8 @@ import {
   useConfirm,
   useToast,
 } from "../components/ui";
-import { AlgorithmCell, EntryIcon, EntryNameCell, EntryTypeIconCell, ExpiryCell, HealthIcon, LockCell, NAME_COLUMN_CLASS, TYPE_ICON } from "../components/entry";
+import { ContainerReportView } from "../components/ContainerReportView";
+import { AlgorithmCell, EntryIcon, EntryNameCell, EntryTypeIconCell, ExpiryDateCell, HealthIcon, LockCell, NAME_COLUMN_CLASS, ValidityCell, TYPE_ICON } from "../components/entry";
 import { AssignWorkspaceDialog, CaReplyDialog, CsrDialog, EntryInspector, ExportDialog, LabelsDialog, RenameDialog } from "../components/EntryDialogs";
 import { GenerateKeyPairDialog, GenerateSecretKeyDialog, ImportCertificateDialog, ImportFromKeystoreDialog, ImportKeyPairDialog } from "../components/AddEntryDialogs";
 import { shortcutLabel } from "../lib/platform";
@@ -593,6 +594,7 @@ export const KeystoresView: React.FC = () => {
   } = store;
   const toast = useToast();
   const confirm = useConfirm();
+  const [keystoreWorkspaces, setKeystoreWorkspaces] = useState(false);
 
   const [navHidden, setNavHidden] = useState(() => {
     try {
@@ -616,6 +618,7 @@ export const KeystoresView: React.FC = () => {
   const [selected, setSelected] = useState<string[]>([]);
   const [focusEntryId, setFocusEntryId] = useState<string | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
+  const [containerOpen, setContainerOpen] = useState(false);
   const [diff, setDiff] = useState<{ result: DiffResult | null; error: string | null; busy: boolean }>({ result: null, error: null, busy: false });
   const [bulkLabelOpen, setBulkLabelOpen] = useState(false);
   const [clip, setClip] = useState<Clip | null>(clipboardMemory);
@@ -684,7 +687,7 @@ export const KeystoresView: React.FC = () => {
         {navigator}
         <div className="flex-1 min-w-0 overflow-y-auto">
           <div className="max-w-[1320px] mx-auto px-8 py-7">
-            <PageHeader icon={FolderArchive} title="Keystores" leading={showNav} description="Open PKCS#12, JKS and JCEKS keystores, or create a new one." />
+            <PageHeader icon={FolderArchive} title="Keystores" leading={showNav} description="Open PKCS#12, JKS, JCEKS, BKS, UBER and BCFKS keystores, or create a new one." />
             <Card className="py-16">
               <EmptyState
                 icon={FolderArchive}
@@ -859,13 +862,14 @@ export const KeystoresView: React.FC = () => {
     },
     { id: "alias", header: "Alias", className: NAME_COLUMN_CLASS, sortValue: (e) => e.alias.toLowerCase(), cell: (e) => <EntryNameCell entry={e} icon="narrow" /> },
     { id: "alg", header: "Algorithm", hideBelow: "lg", sortValue: (e) => e.algorithm, cell: (e) => <AlgorithmCell entry={e} /> },
-    { id: "expiry", header: "Expires", width: "160px", hideBelow: "sm", sortValue: (e) => daysUntilExpiry(e), cell: (e) => <ExpiryCell entry={e} /> },
+    { id: "expiry", header: "Expires", width: "136px", hideBelow: "sm", sortValue: (e) => daysUntilExpiry(e), cell: (e) => <ExpiryDateCell entry={e} /> },
+    { id: "validity", header: "Validity", width: "112px", hideBelow: "lg", sortValue: (e) => daysUntilExpiry(e), cell: (e) => <ValidityCell entry={e} /> },
     { id: "status", header: "Status", width: "88px", align: "center", sortValue: (e) => HEALTH_RANK[entryHealth(e)], cell: (e) => <HealthIcon entry={e} /> },
     {
       id: "actions",
       header: <span className="sr-only">Actions</span>,
       align: "right",
-      width: "112px",
+      width: "136px",
       cell: (entry) => (
         <div className="inline-flex items-center gap-0.5" onClick={(ev) => ev.stopPropagation()}>
           {isKeyLocked(entry) ? (
@@ -873,6 +877,7 @@ export const KeystoresView: React.FC = () => {
           ) : (
             <IconButton icon={Download} label={`Export ${entry.alias}`} onClick={() => setDialog({ kind: "export", entry })} />
           )}
+          <IconButton icon={Layers} label={`Workspaces for ${entry.alias}`} onClick={() => setDialog({ kind: "workspaces", entry })} data-testid={`row-workspaces-${entry.alias}`} />
           <IconButton icon={Trash2} label={`Delete ${entry.alias}`} tone="danger" onClick={() => deleteWithConfirm([entry])} />
           <Menu items={rowMenu(entry)} trigger={(p) => <IconButton icon={MoreHorizontal} label={`More actions for ${entry.alias}`} {...p} data-testid={`row-menu-${entry.alias}`} />} />
         </div>
@@ -881,7 +886,7 @@ export const KeystoresView: React.FC = () => {
   ];
 
   const addMenu: MenuItem[] = [
-    { label: "Generate key pair…", hint: "RSA, ECDSA or Ed25519 with an X.509 certificate", icon: KeyRound, onSelect: () => setDialog({ kind: "keypair" }), testId: "add-keypair" },
+    { label: "Generate key pair…", hint: "A private key with an X.509 certificate", icon: KeyRound, onSelect: () => setDialog({ kind: "keypair" }), testId: "add-keypair" },
     { label: "Generate CA key pair…", hint: "A root or intermediate certificate authority", icon: ShieldCheck, onSelect: () => setDialog({ kind: "ca" }), testId: "add-ca" },
     {
       label: "Generate secret key…",
@@ -893,7 +898,7 @@ export const KeystoresView: React.FC = () => {
     },
     { label: "Import trusted certificates…", hint: "PEM, DER or PKCS#7 bundle", icon: ShieldCheck, onSelect: () => setDialog({ kind: "cert" }), divider: true, testId: "add-cert" },
     { label: "Import key pair…", hint: "Private key file plus certificate chain", icon: FileKey2, onSelect: () => setDialog({ kind: "importkp" }), testId: "add-importkp" },
-    { label: "Import from another keystore…", hint: "Merge entries from a .p12/.jks/.jceks", icon: Import, onSelect: () => setDialog({ kind: "merge" }) },
+    { label: "Import from another keystore…", hint: "Merge entries from a keystore in any supported format", icon: Import, onSelect: () => setDialog({ kind: "merge" }) },
     ...(clip ? [{ label: `Paste ${clip.entries.map((e) => `'${e.alias}'`).join(", ")}`, hint: "From the keystore clipboard", icon: ClipboardPaste, onSelect: paste, divider: true, testId: "add-paste" }] : []),
   ];
 
@@ -918,8 +923,11 @@ export const KeystoresView: React.FC = () => {
         }
       },
     },
-    { label: "Convert format…", hint: "PKCS#12, JKS or JCEKS, on the Convert page", icon: ArrowLeftRight, onSelect: () => openConverter("keystore"), testId: "ks-convert" },
+    { label: "Convert format…", hint: "To any supported format, on the Convert page", icon: ArrowLeftRight, onSelect: () => openConverter("keystore"), testId: "ks-convert" },
     { label: "Export to PEM…", hint: "Certificates and keys in one PEM file", icon: FileOutput, onSelect: () => openConverter("extract"), testId: "ks-extract" },
+    ...(ks.container
+      ? [{ label: "Container details…", hint: "MAC, encryption and iteration counts of the file", icon: ShieldCheck, onSelect: () => setContainerOpen(true), testId: "ks-container" }]
+      : []),
     { label: "Compare…", hint: "Against another open keystore or the file on disk", icon: FileText, onSelect: () => setDiffOpen(true), divider: true, testId: "ks-compare" },
     { label: "Change password…", icon: KeySquare, onSelect: () => setDialog({ kind: "password" }) },
     { label: "Export inventory (CSV)…", icon: FileText, onSelect: exportCsv, testId: "ks-export-csv" },
@@ -973,6 +981,14 @@ export const KeystoresView: React.FC = () => {
                   <Button variant={ks.dirty ? "primary" : "secondary"} icon={Save} onClick={() => save(ks.id)} data-testid="ks-save" title={shortcutLabel("Save (Ctrl+S)")}>
                     Save
                   </Button>
+                  <IconButton
+                    icon={Layers}
+                    label={`Add ${ks.name} to a workspace`}
+                    onClick={() => setKeystoreWorkspaces(true)}
+                    disabled={!ks.entries.length}
+                    className="!w-9 !h-9 border border-line-strong"
+                    data-testid="ks-workspaces"
+                  />
                   <Menu
                     items={addMenu}
                     width={300}
@@ -1102,6 +1118,7 @@ export const KeystoresView: React.FC = () => {
                   selectedKey={focusEntryId}
                   onRowClick={(entry) => openEntry(ks.id, entry)}
                   initialSort={{ id: "type", dir: "asc" }}
+                  striped
                   empty={
                     entries.length === 0 ? (
                       <EmptyState
@@ -1198,6 +1215,7 @@ export const KeystoresView: React.FC = () => {
       <RenameDialog keystore={ks} entry={dialog?.kind === "rename" ? current : null} onClose={() => setDialog(null)} />
       <LabelsDialog keystore={ks} entry={dialog?.kind === "labels" ? current : null} onClose={() => setDialog(null)} />
       <AssignWorkspaceDialog entry={dialog?.kind === "workspaces" ? current : null} onClose={() => setDialog(null)} />
+      <AssignWorkspaceDialog group={keystoreWorkspaces ? { name: ks.name, ids: ks.entries.map((e) => e.id) } : null} onClose={() => setKeystoreWorkspaces(false)} />
       <GenerateKeyPairDialog keystore={ks} open={dialog?.kind === "keypair" || dialog?.kind === "ca"} presetCa={dialog?.kind === "ca"} onClose={() => setDialog(null)} />
       <GenerateSecretKeyDialog keystore={ks} open={dialog?.kind === "secret"} onClose={() => setDialog(null)} />
       <ImportCertificateDialog keystore={ks} open={dialog?.kind === "cert"} onClose={() => setDialog(null)} />
@@ -1215,6 +1233,11 @@ export const KeystoresView: React.FC = () => {
             setDialog(null);
           }}
         />
+      )}
+      {containerOpen && ks.container && (
+        <Modal open onClose={() => setContainerOpen(false)} title={`Container of ${ks.name}`} description="As the file on disk protects its contents. Unsaved changes are not reflected." icon={ShieldCheck} size="lg" testId="ks-container-dialog">
+          <ContainerReportView report={ks.container} />
+        </Modal>
       )}
       {diffOpen && (
         <DiffDialog

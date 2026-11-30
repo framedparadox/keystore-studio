@@ -10,6 +10,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Its own job: an advisory published today must not hide the build and test results.
+  deny:
+    name: Dependency advisories and licences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: src-tauri/Cargo.toml
+
   test:
     name: Frontend and Rust tests
     runs-on: ubuntu-24.04
@@ -22,6 +33,10 @@ jobs:
           node-version: 22
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # First: it takes seconds and needs nothing but the sources.
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -33,4 +48,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+      # After `pnpm build`: the Tauri macros read the built frontend.
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      # Every failing test file is reported, not only the first.
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets --no-fail-fast

@@ -209,7 +209,18 @@ fn parse_signed_data(der: &[u8]) -> Res<ParsedSignedData> {
                     r.next().read_set_of(|r| read_algorithm_id(r).map(|_| ()))?;
                     let (e_content_type, content) = r.next().read_sequence(|r| {
                         let ect = r.next().read_oid()?.components().to_vec();
-                        let data = r.read_optional(|r| r.read_tagged(Tag::context(0), |r| r.read_bytes()))?;
+                        let data = r.read_optional(|r| r.read_tagged(Tag::context(0), |r| r.read_der()))?;
+                        let data = match data {
+                            // CMS: an OCTET STRING (possibly constructed, in BER).
+                            Some(d) if d.first().is_some_and(|t| t & 0x1F == 0x04) => Some(yasna::parse_ber(&d, |r| r.read_bytes())?),
+                            // PKCS#7 (Authenticode) signs any type: the digest covers its content octets.
+                            Some(d) if ect != oids::PKCS7_DATA => match crate::keys::der_content(&d) {
+                                Some(content) => Some(content.to_vec()),
+                                None => return Err(yasna::ASN1Error::new(yasna::ASN1ErrorKind::Invalid)),
+                            },
+                            Some(_) => return Err(yasna::ASN1Error::new(yasna::ASN1ErrorKind::Invalid)),
+                            None => None,
+                        };
                         Ok((ect, data))
                     })?;
                     let mut certificates = Vec::new();
@@ -262,9 +273,99 @@ fn parse_signed_data(der: &[u8]) -> Res<ParsedSignedData> {
     .map_err(|err| format!("not a valid PKCS#7/CMS SignedData structure: {err}"))
 }
 
+/// The signed content of a SignedData and its first signer's signature and unsigned attributes,
+/// for formats built on PKCS#7 (Authenticode).
+pub struct SignedContent {
+    pub content_type: Vec<u64>,
+    pub content: Option<Vec<u8>>,
+    pub signature: Vec<u8>,
+    unsigned_attrs: Option<Vec<u8>>,
+}
+
+impl SignedContent {
+    /// Every value of the unsigned attributes of one type.
+    pub fn unsigned_attribute_values(&self, arcs: &[u64]) -> Vec<Vec<u8>> {
+        let Some(raw) = &self.unsigned_attrs else { return Vec::new() };
+        let mut set = raw.clone();
+        set[0] = 0x31;
+        let mut found = Vec::new();
+        let parsed = yasna::parse_ber(&set, |r| {
+            r.read_set_of(|r| {
+                r.read_sequence(|r| {
+                    let attr = r.next().read_oid()?;
+                    r.next().read_set_of(|r| {
+                        let value = r.read_der()?;
+                        if attr.components().as_slice() == arcs {
+                            found.push(value);
+                        }
+                        Ok(())
+                    })
+                })
+            })
+        });
+        if parsed.is_ok() { found } else { Vec::new() }
+    }
+
+    pub fn unsigned_attribute(&self, arcs: &[u64]) -> Option<Vec<u8>> {
+        self.unsigned_attribute_values(arcs).into_iter().next()
+    }
+}
+
+pub fn signed_content(der: &[u8]) -> Res<SignedContent> {
+    check_der_lengths(der)?;
+    let mut parsed = parse_signed_data(der)?;
+    let signer = if parsed.signers.is_empty() { return Err("the structure holds no signature".into()) } else { parsed.signers.remove(0) };
+    Ok(SignedContent { content_type: parsed.e_content_type, content: parsed.content, signature: signer.signature, unsigned_attrs: signer.unsigned_attrs_raw })
+}
+
+/// `content` wrapped in a SEQUENCE header again.
+pub fn sequence_of(content: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x30];
+    out.extend(der_length(content.len()));
+    out.extend_from_slice(content);
+    out
+}
+
+/// The first definite-length DER element of `data`, without what follows it.
+pub fn first_element(data: &[u8]) -> Option<&[u8]> {
+    let content = crate::keys::der_content(data)?;
+    let end = content.as_ptr() as usize - data.as_ptr() as usize + content.len();
+    data.get(..end)
+}
+
 /// Certificates contained in a PKCS#7 structure (PEM-decoded DER input).
 pub fn certificates_from_pkcs7(der: &[u8]) -> Res<Vec<Vec<u8>>> {
     Ok(parse_signed_data(der)?.certificates)
+}
+
+const SHAKE128: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 2, 11];
+const SHAKE256: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 2, 12];
+
+fn shake_name(oid: &[u64]) -> Option<&'static str> {
+    match oid {
+        o if o == SHAKE128 => Some("SHAKE128"),
+        o if o == SHAKE256 => Some("SHAKE256"),
+        _ => None,
+    }
+}
+
+/// The SHAKE message digest CMS uses: 32 bytes of SHAKE128, 64 of SHAKE256.
+fn shake_digest(oid: &[u64], data: &[u8]) -> Vec<u8> {
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+    let read = |mut reader: Box<dyn XofReader>, len: usize| {
+        let mut out = vec![0u8; len];
+        reader.read(&mut out);
+        out
+    };
+    if oid == SHAKE128 {
+        let mut h = sha3::Shake128::default();
+        h.update(data);
+        read(Box::new(h.finalize_xof()), 32)
+    } else {
+        let mut h = sha3::Shake256::default();
+        h.update(data);
+        read(Box::new(h.finalize_xof()), 64)
+    }
 }
 
 fn find_attr(set_der: &[u8], arcs: &[u64]) -> Option<Vec<u8>> {
@@ -393,15 +494,23 @@ pub fn verify_with_trust(cms_der: &[u8], detached_content: Option<&[u8]>, extra_
         let summary = x509::cert_summary(cert)?;
         let cert_info = x509::parse_certificate(cert)?;
         info.subject = x509::name_der_to_string(&summary.subject_raw);
-        let Some(hash) = hash else {
-            info.error = Some(format!("unsupported digest algorithm {}", oids::oid_str(&s.digest_oid)));
-            signers.push(info);
-            continue;
-        };
-        let sig_alg = match s.sig_oid.as_slice() {
-            a if a == oids::RSA_ENCRYPTION => Some(SigAlg::Rsa(hash)),
-            a if a == oids::EC_PUBLIC_KEY => Some(SigAlg::Ecdsa(hash)),
-            a => SigAlg::from_oid(a),
+        // ML-DSA and SLH-DSA signers may digest the content with SHAKE (RFC 9814, RFC 9882).
+        let shake = SigAlg::from_oid(&s.sig_oid).filter(|a| matches!(a, SigAlg::PostQuantum(_))).and_then(|a| shake_name(&s.digest_oid).map(|name| (a, name)));
+        if let Some((_, name)) = shake {
+            info.digest_algorithm = name.into();
+        }
+        let sig_alg = match (hash, shake) {
+            (_, Some((alg, _))) => Some(alg),
+            (None, None) => {
+                info.error = Some(format!("unsupported digest algorithm {}", oids::oid_str(&s.digest_oid)));
+                signers.push(info);
+                continue;
+            }
+            (Some(hash), None) => match s.sig_oid.as_slice() {
+                a if a == oids::RSA_ENCRYPTION => Some(SigAlg::Rsa(hash)),
+                a if a == oids::EC_PUBLIC_KEY => Some(SigAlg::Ecdsa(hash)),
+                a => SigAlg::from_oid(a),
+            },
         };
         let Some(sig_alg) = sig_alg else {
             info.error = Some(format!("unsupported signature algorithm {}", info.signature_algorithm));
@@ -424,7 +533,11 @@ pub fn verify_with_trust(cms_der: &[u8], detached_content: Option<&[u8]>, extra_
                 }
                 if let Some(content) = &content {
                     let md = find_attr(&set, oids::ATTR_MESSAGE_DIGEST).and_then(|v| yasna::parse_der(&v, |r| r.read_bytes()).ok());
-                    info.content_digest_valid = Some(md.as_deref() == Some(hash.digest(content).as_slice()));
+                    let expected = match hash {
+                        Some(hash) => hash.digest(content),
+                        None => shake_digest(&s.digest_oid, content),
+                    };
+                    info.content_digest_valid = Some(md.as_deref() == Some(expected.as_slice()));
                 }
             }
             (None, Some(content)) => {

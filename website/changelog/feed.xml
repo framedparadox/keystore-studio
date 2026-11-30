@@ -5,7 +5,7 @@
   <id>https://keystore-studio.app/changelog/</id>
   <link rel="self" type="application/atom+xml" href="https://keystore-studio.app/changelog/feed.xml" />
   <link rel="alternate" type="text/html" href="https://keystore-studio.app/changelog/" />
-  <updated>2026-11-25T06:04:53Z</updated>
+  <updated>2026-11-28T00:00:00Z</updated>
   <author>
     <name>Keystore Studio contributors</name>
     <uri>https://github.com/framedparadox/keystore-studio</uri>
@@ -15,13 +15,35 @@
   <rights>MIT License</rights>
 
   <entry>
+    <title>Keystore Studio 1.0.1 (not yet released): security fixes that affect 1.0.0</title>
+    <id>https://keystore-studio.app/changelog/#v1.0.1</id>
+    <link rel="alternate" type="text/html" href="https://keystore-studio.app/changelog/#v1.0.1" />
+    <updated>2026-11-28T00:00:00Z</updated>
+    <summary>Not yet released; the downloads are still 1.0.0. Lists security and data fixes that affect 1.0.0, and the new features in the source.</summary>
+    <content type="html"><![CDATA[
+<p><b>1.0.1 is not released.</b> No date is set, and the downloads are still 1.0.0.</p>
+<p><b>Security, affecting 1.0.0:</b></p>
+<ul>
+<li>OCSP responses could be forged or replayed, and an unverified one could be shown as good.</li>
+<li>TLS inspection could report "trusted" although the server did not prove it holds the key.</li>
+<li>The release build contained the end-to-end test bridge, active when KEYSTORE_STUDIO_E2E is set. Keep it unset.</li>
+<li>Chain validation accepted unknown critical extensions, some name constraint violations and MD5 or SHA-1 signatures.</li>
+<li>An opened CRL's signer was not checked; a crafted PKCS#12 could freeze opening; a fractional JWT expiry was ignored; Renew and Rotate key dropped extensions such as name constraints.</li>
+</ul>
+<p><b>Data fixes:</b> JCEKS secret keys written by 1.0.0 cannot be read by Java; traditional EC private key exports named no curve; keytool-made PKCS#12 files showed phantom entries.</p>
+<p><b>Added:</b> a Toolbox page, TLS options, STARTTLS, endpoint checks, a TLS scan, CT search, more key types and formats, issuance extensions and templates, CMS encryption and more.</p>
+<p><a href="https://keystore-studio.app/changelog/#v1.0.1">Full notes</a></p>
+]]></content>
+  </entry>
+
+  <entry>
     <title>Keystore Studio 1.0.0: first public release</title>
     <id>https://keystore-studio.app/changelog/#v1.0.0</id>
     <link rel="alternate" type="text/html" href="https://keystore-studio.app/changelog/#v1.0.0" />
     <link rel="related" type="text/html" href="https://github.com/framedparadox/keystore-studio/releases/tag/v1.0.0" />
     <published>2026-11-25T06:04:53Z</published>
-    <updated>2026-11-25T06:04:53Z</updated>
-    <summary>The first public release, for Windows, macOS and Linux. No accounts, no telemetry, MIT licensed.</summary>
+    <updated>2026-11-28T00:00:00Z</updated>
+    <summary>The first public release, with installers for Windows and Apple silicon Macs. No accounts, no telemetry, MIT licensed.</summary>
     <content type="html"><![CDATA[
 <p>The first public release of Keystore Studio, a native workbench for Java keystores, PKCS#12 files and X.509 certificates. Download for Windows and Apple silicon Macs, or build from source on Linux.</p>
 <ul>
@@ -34,7 +56,7 @@
 <li><b>Vault and Workspaces.</b> Passwords under one master key (Argon2id, AES-256-GCM); entries and certificates grouped by project.</li>
 <li><b>Productivity.</b> Command palette, built-in terminal, tool detection, drag and drop, session restore, light, dark and system themes.</li>
 </ul>
-<p>Security and quality: interop tests against keytool, jarsigner, openssl and ssh-keygen; fuzzed parsers; a strict Content Security Policy; cargo deny in CI.</p>
+<p>Security and quality: interop tests against keytool, jarsigner, openssl and ssh-keygen; fuzzed parsers; a strict Content Security Policy; cargo deny dependency checks. Security and data bugs found since are listed under <a href="https://keystore-studio.app/changelog/#v1.0.1">1.0.1</a>.</p>
 <p><a href="https://keystore-studio.app/changelog/#v1.0.0">Full release notes</a> · <a href="https://keystore-studio.app/downloads/">Get it</a></p>
 ]]></content>
   </entry>

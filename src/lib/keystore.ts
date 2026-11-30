@@ -100,9 +100,28 @@ export const ENTRY_TYPE_LABEL: Record<EntryType, string> = {
  */
 export const isCaEntry = (e: KeystoreEntry) => e.entry_type === "KeyPair" && !!e.certificate_chain[0]?.is_ca;
 
-/** Type label for one entry: trusted certificates that are CAs read "CA certificate". */
+export type CertificateRole = "root" | "intermediate" | "end-entity";
+
+export const CERTIFICATE_ROLE_LABEL: Record<CertificateRole, string> = {
+  root: "Root certificate",
+  intermediate: "Intermediate certificate",
+  "end-entity": "End-entity certificate",
+};
+
+/**
+ * Where a certificate stands: a self-signed CA is a root, any other CA an intermediate. `position`
+ * is its place in a chain (leaf first): above the leaf it issued something, even if it does not say
+ * it is a CA, as some old roots do not.
+ */
+/** Whether a certificate presents itself as self-signed, verified or not. For labels, not for trust. */
+export const claimsSelfSigned = (c: { self_signed: boolean; self_signature_unverified?: boolean } | undefined): boolean => !!c && (c.self_signed || !!c.self_signature_unverified);
+
+export const certificateRole = (c: { is_ca: boolean; self_signed: boolean; self_signature_unverified?: boolean } | undefined, position = 0): CertificateRole =>
+  !c || (!c.is_ca && position === 0) ? "end-entity" : claimsSelfSigned(c) ? "root" : "intermediate";
+
+/** Type label for one entry: trusted CA certificates are named root or intermediate. */
 export const entryTypeName = (e: Pick<KeystoreEntry, "entry_type" | "certificate_chain">) =>
-  e.entry_type === "TrustedCertificate" && e.certificate_chain[0]?.is_ca ? "CA certificate" : ENTRY_TYPE_LABEL[e.entry_type];
+  e.entry_type === "TrustedCertificate" && e.certificate_chain[0]?.is_ca ? CERTIFICATE_ROLE_LABEL[certificateRole(e.certificate_chain[0])] : ENTRY_TYPE_LABEL[e.entry_type];
 
 /**
  * Whether an entry's key must be unlocked before it can be used.
@@ -158,8 +177,15 @@ export const cnOf = (dn: string) => /(?:^|,\s*)CN=((?:\\.|[^,])+)/.exec(dn)?.[1]
 export interface ExportTarget {
   id: string;
   label: string;
+  /** One line on what the format is and where it is used. */
+  hint: string;
   ext: string;
+  /** The tab it is listed under in the export dialog. */
   group: "Certificate" | "Public key" | "Private key" | "Keystore" | "Secret key";
+  /** The heading it is listed under inside its tab. */
+  subgroup: string;
+  /** Carries the issuer chain as well as the certificate. */
+  includesChain?: boolean;
   needsPassword?: boolean;
   /** Takes a password to encrypt the file, but can be written without one. */
   optionalPassword?: boolean;
@@ -167,25 +193,34 @@ export interface ExportTarget {
   appliesTo: EntryType[];
 }
 
+const CERTS: EntryType[] = ["KeyPair", "TrustedCertificate"];
+
+/** Every export format, in the order the export dialog lists them. The first one is the default. */
 export const EXPORT_TARGETS: ExportTarget[] = [
-  { id: "cert_pem", label: "Certificate (PEM)", ext: "pem", group: "Certificate", appliesTo: ["KeyPair", "TrustedCertificate"] },
-  { id: "cert_der", label: "Certificate (DER .cer)", ext: "cer", group: "Certificate", appliesTo: ["KeyPair", "TrustedCertificate"] },
-  { id: "chain_pem", label: "Full chain (PEM)", ext: "pem", group: "Certificate", appliesTo: ["KeyPair"] },
-  { id: "pkcs7_pem", label: "PKCS#7 bundle (PEM .p7b)", ext: "p7b", group: "Certificate", appliesTo: ["KeyPair", "TrustedCertificate"] },
-  { id: "pkcs7_der", label: "PKCS#7 bundle (DER .p7b)", ext: "p7b", group: "Certificate", appliesTo: ["KeyPair", "TrustedCertificate"] },
-  { id: "pkipath", label: "PkiPath (.pkipath)", ext: "pkipath", group: "Certificate", appliesTo: ["KeyPair"] },
-  { id: "public_pem", label: "Public key (PEM)", ext: "pub.pem", group: "Public key", appliesTo: ["KeyPair", "TrustedCertificate"] },
-  { id: "public_openssh", label: "OpenSSH public key", ext: "pub", group: "Public key", appliesTo: ["KeyPair", "TrustedCertificate"] },
-  { id: "public_ssh2", label: "SSH2 public key (RFC 4716)", ext: "pub", group: "Public key", appliesTo: ["KeyPair", "TrustedCertificate"] },
-  { id: "public_jwk", label: "JWK (public)", ext: "jwk.json", group: "Public key", appliesTo: ["KeyPair", "TrustedCertificate"] },
-  { id: "private_pkcs8_encrypted", label: "Private key, encrypted PKCS#8 (AES-256)", ext: "key", group: "Private key", needsPassword: true, sensitive: true, appliesTo: ["KeyPair"] },
-  { id: "private_pkcs8_pem", label: "Private key, unencrypted PKCS#8", ext: "key", group: "Private key", sensitive: true, appliesTo: ["KeyPair"] },
-  { id: "private_traditional", label: "Private key, PKCS#1 or SEC1", ext: "key", group: "Private key", sensitive: true, appliesTo: ["KeyPair"] },
-  { id: "private_openssh", label: "Private key, OpenSSH (ssh-keygen format)", ext: "key", group: "Private key", optionalPassword: true, sensitive: true, appliesTo: ["KeyPair"] },
-  { id: "private_jwk", label: "JWK (private)", ext: "jwk.json", group: "Private key", sensitive: true, appliesTo: ["KeyPair"] },
-  { id: "pkcs12", label: "PKCS#12 with key and chain", ext: "p12", group: "Keystore", needsPassword: true, sensitive: true, appliesTo: ["KeyPair", "TrustedCertificate", "SecretKey"] },
-  { id: "secret_hex", label: "Raw key (hex)", ext: "txt", group: "Secret key", sensitive: true, appliesTo: ["SecretKey"] },
-  { id: "secret_jwk", label: "JWK (symmetric)", ext: "jwk.json", group: "Secret key", sensitive: true, appliesTo: ["SecretKey"] },
+  { id: "cert_pem", label: "PEM", hint: "Base-64 text between BEGIN/END CERTIFICATE lines. Read by almost every server and tool.", ext: "pem", group: "Certificate", subgroup: "X.509 certificate", appliesTo: CERTS },
+  { id: "cert_der", label: "DER-encoded X.509", hint: "Binary. Windows, Java and most CAs accept it.", ext: "cer", group: "Certificate", subgroup: "X.509 certificate", appliesTo: CERTS },
+  { id: "cert_b64_cer", label: "Base-64 encoded X.509", hint: "PEM text under a .cer name, as Windows exports it.", ext: "cer", group: "Certificate", subgroup: "X.509 certificate", appliesTo: CERTS },
+  { id: "cert_text", label: "Text description", hint: "Every field written out, in the layout of openssl x509 -text.", ext: "txt", group: "Certificate", subgroup: "X.509 certificate", appliesTo: CERTS },
+  { id: "chain_pem", label: "Full chain (PEM)", hint: "The certificate and its issuers, leaf first, as concatenated PEM.", ext: "pem", group: "Certificate", subgroup: "Chain and bundles", includesChain: true, appliesTo: CERTS },
+  { id: "pkcs7_pem", label: "PKCS#7 (PEM)", hint: "A certificates-only PKCS#7 bundle in Base-64 text.", ext: "p7b", group: "Certificate", subgroup: "Chain and bundles", includesChain: true, appliesTo: CERTS },
+  { id: "pkcs7_der", label: "PKCS#7 (DER)", hint: "A certificates-only PKCS#7 bundle, binary. Windows' .p7b.", ext: "p7b", group: "Certificate", subgroup: "Chain and bundles", includesChain: true, appliesTo: CERTS },
+  { id: "pkcs7_spc", label: "SPC", hint: "Software Publisher Certificate: a DER PKCS#7 bundle for Authenticode code signing.", ext: "spc", group: "Certificate", subgroup: "Chain and bundles", includesChain: true, appliesTo: CERTS },
+  { id: "pkipath", label: "PkiPath", hint: "Java's CertPath encoding (RFC 6066), ordered from the root down.", ext: "pkipath", group: "Certificate", subgroup: "Chain and bundles", includesChain: true, appliesTo: CERTS },
+  { id: "public_pem", label: "PEM (SubjectPublicKeyInfo)", hint: "BEGIN PUBLIC KEY text, as OpenSSL writes it.", ext: "pub.pem", group: "Public key", subgroup: "Standard", appliesTo: CERTS },
+  { id: "public_jwk", label: "JWK", hint: "JSON Web Key, for JOSE and OAuth configuration.", ext: "jwk.json", group: "Public key", subgroup: "Standard", appliesTo: CERTS },
+  { id: "public_openssh", label: "OpenSSH", hint: "One line for authorized_keys.", ext: "pub", group: "Public key", subgroup: "SSH", appliesTo: CERTS },
+  { id: "public_ssh2", label: "SSH2 (RFC 4716)", hint: "The SECSH format some SSH servers and PuTTY read.", ext: "pub", group: "Public key", subgroup: "SSH", appliesTo: CERTS },
+  { id: "private_pkcs8_encrypted", label: "Encrypted PKCS#8", hint: "AES-256, protected by the password below. The safest way to move a key.", ext: "key", group: "Private key", subgroup: "PKCS#8", needsPassword: true, sensitive: true, appliesTo: ["KeyPair"] },
+  { id: "private_pkcs8_pem", label: "Unencrypted PKCS#8", hint: "BEGIN PRIVATE KEY text, readable by anyone who has the file.", ext: "key", group: "Private key", subgroup: "PKCS#8", sensitive: true, appliesTo: ["KeyPair"] },
+  { id: "private_traditional", label: "PKCS#1 or SEC1", hint: "BEGIN RSA / EC PRIVATE KEY, for older tools.", ext: "key", group: "Private key", subgroup: "Traditional", sensitive: true, appliesTo: ["KeyPair"] },
+  { id: "private_openssh", label: "OpenSSH", hint: "The ssh-keygen format, encrypted when you give a passphrase.", ext: "key", group: "Private key", subgroup: "Other", optionalPassword: true, sensitive: true, appliesTo: ["KeyPair"] },
+  { id: "private_ppk", label: "PuTTY (.ppk v3)", hint: "For PuTTY 0.75 and later, WinSCP and others. Encrypted when you give a passphrase.", ext: "ppk", group: "Private key", subgroup: "PuTTY", optionalPassword: true, sensitive: true, appliesTo: ["KeyPair"] },
+  { id: "private_ppk2", label: "PuTTY (.ppk v2)", hint: "For PuTTY older than 0.75. Its password protection is weak.", ext: "ppk", group: "Private key", subgroup: "PuTTY", optionalPassword: true, sensitive: true, appliesTo: ["KeyPair"] },
+  { id: "private_pvk", label: "Microsoft PVK", hint: "RSA only, for old Windows tools. Weak RC4 encryption when you give a passphrase.", ext: "pvk", group: "Private key", subgroup: "Other", optionalPassword: true, sensitive: true, appliesTo: ["KeyPair"] },
+  { id: "private_jwk", label: "JWK (private)", hint: "JSON Web Key including the private parameters.", ext: "jwk.json", group: "Private key", subgroup: "Other", sensitive: true, appliesTo: ["KeyPair"] },
+  { id: "pkcs12", label: "PKCS#12", hint: "A password-protected .p12 with the key and its chain (or the certificate alone).", ext: "p12", group: "Keystore", subgroup: "Keystore", needsPassword: true, sensitive: true, appliesTo: ["KeyPair", "TrustedCertificate", "SecretKey"] },
+  { id: "secret_hex", label: "Raw key (hex)", hint: "The key bytes as hexadecimal text.", ext: "txt", group: "Secret key", subgroup: "Secret key", sensitive: true, appliesTo: ["SecretKey"] },
+  { id: "secret_jwk", label: "JWK (symmetric)", hint: "JSON Web Key of type oct.", ext: "jwk.json", group: "Secret key", subgroup: "Secret key", sensitive: true, appliesTo: ["SecretKey"] },
 ];
 
 export const KEY_USAGES: { id: string; label: string }[] = [
@@ -202,6 +237,8 @@ export type CertProfileName = "server" | "client" | "codesign" | "ca";
 
 /** Key usage for a profile. `keyEncipherment` is an RSA key-transport bit, so EC and Ed25519 omit it. */
 export function profileUsages(profile: CertProfileName, algorithm: string): { isCa: boolean; ku: string[]; eku: string[] } {
+  // X25519 only agrees keys: it signs nothing, so it takes one usage whatever the profile.
+  if (algorithm === "X25519") return { isCa: false, ku: ["keyAgreement"], eku: [] };
   const encipher = algorithm === "RSA" ? ["keyEncipherment"] : [];
   switch (profile) {
     case "server":
@@ -222,10 +259,12 @@ export function canonicalAlias(format: KeystoreFormat, alias: string): string {
 }
 
 /** Why a save into `target` would drop data. Empty means the save can proceed. */
-export function saveProblems(entries: { entry_type: string; locked: boolean }[], source: KeystoreFormat, target: KeystoreFormat): string[] {
+export function saveProblems(entries: { entry_type: string; locked: boolean; algorithm?: string }[], source: KeystoreFormat, target: KeystoreFormat): string[] {
   const problems: string[] = [];
   const secrets = entries.filter((e) => e.entry_type === "SecretKey").length;
   if (!canHoldSecretKeys(target) && secrets) problems.push(`${FORMAT_INFO[target].label} cannot store secret keys; ${secrets} secret key(s) would be lost. Choose PKCS#12 or JCEKS.`);
+  const passwords = entries.filter((e) => e.algorithm === PASSWORD_ALGORITHM).length;
+  if (target === "BCFKS" && passwords) problems.push(`BCFKS cannot store password entries; ${passwords} stored password(s) could not be written. Choose PKCS#12 or JCEKS, or remove them first.`);
   const locked = entries.filter((e) => e.locked).length;
   if (locked && FORMAT_INFO[target].keyProtection !== FORMAT_INFO[source].keyProtection) {
     problems.push(`${locked} entr${locked === 1 ? "y is" : "ies are"} locked by a separate key password and can only be saved as ${FORMAT_INFO[source].label}${source === "BKS" || source === "UBER" ? " or " + (source === "BKS" ? "UBER" : "BKS") : ""}. Unlock them first.`);
@@ -233,7 +272,10 @@ export function saveProblems(entries: { entry_type: string; locked: boolean }[],
   return problems;
 }
 
-/** Renewal length counted from today. Public TLS server certificates are capped at 398 days. */
+/**
+ * Renewal length counted from today. Renewal is signed by a CA open here, which is a private CA,
+ * so the shorter public TLS limits do not bind it; server certificates are still held to 398 days.
+ */
 export function renewalTerm(entry: KeystoreEntry): { days: number; cap: number | null; note: string } {
   const leaf = entry.certificate_chain[0];
   const lifetime = leaf ? Math.max(1, Math.round((leaf.not_after - leaf.not_before) / 86400)) : 365;
@@ -252,7 +294,7 @@ const keyId = (value?: string | null) => (value ?? "").replace(/[^0-9a-fA-F]/g, 
  */
 export function findIssuingCa(entry: KeystoreEntry, pools: { entries: KeystoreEntry[] }[]): KeystoreEntry | null {
   const leaf = entry.certificate_chain[0];
-  if (!leaf || leaf.self_signed) return null;
+  if (!leaf || claimsSelfSigned(leaf)) return null;
   const candidates = pools.flatMap((ks) => ks.entries).filter((e) => isCaEntry(e) && e.id !== entry.id);
   const aki = keyId(leaf.authority_key_id);
   if (aki) return candidates.find((e) => keyId(e.certificate_chain[0]?.subject_key_id) === aki) ?? null;
@@ -282,3 +324,15 @@ export const splitList = (s: string) =>
 export function pkcs12BuildReady(input: { hasCertificate: boolean; hasKey: boolean; passphrase: string; confirm: string }): boolean {
   return input.hasCertificate && input.hasKey && input.passphrase.length > 0 && input.passphrase === input.confirm;
 }
+
+/** The secret key algorithm under which keytool stores a password (-importpass). */
+export const PASSWORD_ALGORITHM = "PBEWithMD5AndDES";
+/** Java builds a password key from printable ASCII only. */
+export const isStorablePassword = (s: string) => /^[\x20-\x7e]+$/.test(s);
+export const asciiToHex = (s: string) => [...s].map((c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+export const hexToAscii = (hex: string) => (hex.match(/../g) ?? []).map((b) => String.fromCharCode(parseInt(b, 16))).join("");
+
+/** ML-DSA, SLH-DSA and ML-KEM: signatures are verified (experimentally), nothing is made with them. */
+export const isPostQuantum = (algorithm: string) => /^(ML-DSA|SLH-DSA|ML-KEM)-/.test(algorithm);
+/** A public key's size in words: a post-quantum key is measured by the bytes of its encoding. */
+export const keySizeLabel = (algorithm: string, bits: number) => (!bits ? "" : isPostQuantum(algorithm) ? `${bits / 8}-byte key` : `${bits}-bit`);

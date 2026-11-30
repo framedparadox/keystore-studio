@@ -34,6 +34,20 @@ fn parse_everything(data: &[u8]) {
     let _ = openssh::parse_ssh2_public_key(&String::from_utf8_lossy(data));
     let _ = keys::PrivateKey::from_jwk(&String::from_utf8_lossy(data));
     let _ = keystore_studio_lib::convert::spki_from_any(data, Some("pw"));
+    let source = || keystore_studio_lib::matcher::MatchSource { name: "x".into(), data: data.to_vec(), password: Some("pw".into()) };
+    let _ = keystore_studio_lib::matcher::compare(&[source(), source()]);
+    let _ = keystore_studio_lib::asn1::parse(data, 0, false);
+    let _ = keystore_studio_lib::asn1::parse(data, 1, true);
+    let _ = keystore_studio_lib::container::report(data, None);
+    let _ = keystore_studio_lib::jwt::verify_with_key("eyJhbGciOiJSUzI1NiJ9.e30.AA", data);
+    let _ = keystore_studio_lib::sshcert::parse_blob(data);
+    let _ = keystore_studio_lib::templates::from_certificate(data);
+    let _ = keystore_studio_lib::sshcert::parse_line(&String::from_utf8_lossy(data));
+    let _ = keystore_studio_lib::jwt::decode(&String::from_utf8_lossy(data));
+    let _ = keystore_studio_lib::jarverify::verify_reader(std::io::Cursor::new(data), None);
+    let _ = keystore_studio_lib::lint::lint(data, "web");
+    let _ = keystore_studio_lib::lint::lint(data, "private");
+    let _ = keystore_studio_lib::container::report(data, Some("pw"));
     let _ = x509::parse_certificate(data);
     let _ = x509::parse_csr(data);
     let _ = x509::parse_crl(data, None);
@@ -196,6 +210,47 @@ fn mutations_of_real_files_are_rejected_not_fatal() {
 
 /// A valid file must still open after all that, so the mutation loop above is not passing simply
 /// because everything errors out.
+/// A signed JAR with bytes flipped and cut off at every kind of offset.
+#[test]
+fn mutated_jars_are_rejected_not_fatal() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let (input, output) = (dir.path().join("a.jar"), dir.path().join("s.jar"));
+    let mut w = zip::ZipWriter::new(std::fs::File::create(&input).unwrap());
+    for name in ["a.class", "META-INF/services/x"] {
+        w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(b"content").unwrap();
+    }
+    w.finish().unwrap();
+    let signer = keystore_studio_lib::ops::generate_key_pair(
+        &serde_json::from_value(serde_json::json!({
+            "alias": "j", "algorithm": "ECDSA", "key_size": 0, "curve": "P-256", "subject_dn": "CN=j", "common_name": "", "organization": "",
+            "organizational_unit": "", "locality": "", "state": "", "country": "", "email": "", "validity_days": 5, "is_ca": false,
+            "path_len": null, "sans": [], "key_usage": [], "extended_key_usage": [], "labels": []
+        }))
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    keystore_studio_lib::jar::sign_jar(input.to_str().unwrap(), output.to_str().unwrap(), &signer).unwrap();
+    let bytes = std::fs::read(&output).unwrap();
+    let check = |data: &[u8]| {
+        let _ = keystore_studio_lib::jarverify::verify_reader(std::io::Cursor::new(data), None);
+    };
+    assert_eq!(keystore_studio_lib::jarverify::verify_reader(std::io::Cursor::new(&bytes), None).unwrap().status, "verified");
+    for at in 0..bytes.len() {
+        let mut mutated = bytes.clone();
+        mutated[at] ^= 0xFF;
+        check(&mutated);
+        mutated[at] = 0;
+        check(&mutated);
+    }
+    for end in (0..bytes.len()).step_by(7) {
+        check(&bytes[..end]);
+        check(&bytes[end..]);
+    }
+}
+
 #[test]
 fn the_unmutated_files_still_open() {
     let entry = sample_entry();
@@ -239,6 +294,7 @@ fn sample_entry_named(alias: &str) -> keystore_studio_lib::model::KeystoreEntry 
         crl_distribution_points: vec![],
         ocsp_urls: vec![],
         ca_issuer_urls: vec![],
+        extra: Default::default(),
     };
     keystore_studio_lib::ops::generate_key_pair(&input, None).unwrap()
 }
