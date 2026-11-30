@@ -20,6 +20,7 @@ jobs:
     uses: ./.github/workflows/build-installers.yml
     permissions:
       contents: read
+      id-token: write # Windows signing signs in to Azure with it.
     with:
       tag: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
     secrets:

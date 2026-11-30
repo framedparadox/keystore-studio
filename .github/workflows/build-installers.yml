@@ -1,11 +1,20 @@
-# Builds every installer. It publishes nothing: release-download.yml and release-to-other-repo.yml
-# call it and publish the artifacts it uploads.
+# Builds every installer. It publishes nothing: release-download.yml calls it and publishes the
+# artifacts it uploads.
 #
 #   Windows  x64, x86           .exe (NSIS), .msi, .msix
 #   macOS    Apple silicon, x64 .dmg, .pkg, .app.zip
 #   Linux    x86_64, ARM64      .deb, .rpm, .AppImage, .tar.gz, Arch package, Flatpak, Snap
 #
 # The last job fails unless every one of those files exists, so a release is never missing one.
+#
+# Windows signing with Azure Artifact Signing (formerly Trusted Signing) is on when the repository
+# variable ARTIFACT_SIGNING_ACCOUNT is set; without it the Windows installers are unsigned. It needs
+#   variables    AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, ARTIFACT_SIGNING_ENDPOINT,
+#                ARTIFACT_SIGNING_ACCOUNT, ARTIFACT_SIGNING_PROFILE
+#   environment  "release", named by a federated credential on the Azure app registration
+#   role         "Artifact Signing Certificate Profile Signer" on the certificate profile
+# Sign-in uses GitHub's OIDC token, so there is no client secret to store. Callers must grant
+# `id-token: write`.
 name: Build installers
 
 on:
@@ -29,6 +38,13 @@ jobs:
     name: Windows ${{ matrix.arch }}
     runs-on: windows-2022
     timeout-minutes: 60
+    # Azure accepts the sign-in only from this environment.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SIGNING: ${{ vars.ARTIFACT_SIGNING_ACCOUNT != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -39,21 +55,124 @@ jobs:
             target: i686-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      # This job can sign, so actions from outside GitHub are pinned to a commit.
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           key: ${{ matrix.target }}
       - run: pnpm install --frozen-lockfile
+      # Compiled before signing in: the sign-in token is only valid for a few minutes.
+      - name: Compile
+        run: pnpm tauri build --ci --target ${{ matrix.target }} --no-bundle
+      # The signing library is a .NET 10 component.
+      - uses: actions/setup-dotnet@v6
+        if: env.SIGNING == 'true'
+        with:
+          dotnet-version: 10.0.x
+      - name: Prepare signing
+        if: env.SIGNING == 'true'
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          # Microsoft.ArtifactSigning.Client from nuget.org, pinned by version and SHA-256.
+          CLIENT_VERSION: 1.0.151
+          CLIENT_SHA256: 35375a4bc4e1102da729fc3d8d9925f774c3baae6b8b7ff6398d948ca9ab0d8a
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $missing = 'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'ENDPOINT', 'ACCOUNT', 'PROFILE' |
+            Where-Object { -not [Environment]::GetEnvironmentVariable($_) }
+          if ($missing) {
+            throw "Signing is on but these settings are empty: $($missing -join ', ')"
+          }
+
+          $work = Join-Path $env:RUNNER_TEMP 'artifact-signing'
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          $package = Join-Path $work 'client.zip'
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$env:CLIENT_VERSION/microsoft.artifactsigning.client.$env:CLIENT_VERSION.nupkg"
+          Invoke-WebRequest -Uri $url -OutFile $package
+          if ((Get-FileHash $package -Algorithm SHA256).Hash -ne $env:CLIENT_SHA256) {
+            throw 'The signing library does not match its pinned SHA-256.'
+          }
+          Expand-Archive -Path $package -DestinationPath (Join-Path $work 'client')
+          $dlib = Join-Path $work 'client/bin/x64/Azure.CodeSigning.Dlib.dll'
+
+          $signTool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signTool -or -not (Test-Path $dlib)) {
+            throw 'SignTool.exe or the signing library was not found.'
+          }
+
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $metadataPath = Join-Path $work 'metadata.json'
+          $metadata = @{
+            Endpoint = $env:ENDPOINT
+            CodeSigningAccountName = $env:ACCOUNT
+            CertificateProfileName = $env:PROFILE
+            # Only the Azure CLI session that azure/login creates.
+            ExcludeCredentials = @(
+              'EnvironmentCredential', 'WorkloadIdentityCredential', 'ManagedIdentityCredential',
+              'SharedTokenCacheCredential', 'VisualStudioCredential', 'VisualStudioCodeCredential',
+              'AzurePowerShellCredential', 'AzureDeveloperCliCredential', 'InteractiveBrowserCredential'
+            )
+          }
+          [IO.File]::WriteAllText($metadataPath, ($metadata | ConvertTo-Json), $utf8)
+
+          # Signs everything, the MSIX too. The timestamp keeps a signature valid after the
+          # certificate, which lasts only days, has expired.
+          $signArgs = @(
+            'sign', '/v', '/fd', 'SHA256', '/tr', 'http://timestamp.acs.microsoft.com', '/td', 'SHA256',
+            '/dlib', $dlib, '/dmdf', $metadataPath
+          )
+          # Tauri runs this for the app, the installers and the uninstaller; %1 is the file.
+          $config = @{ bundle = @{ windows = @{ signCommand = @{
+            cmd = $signTool.FullName
+            args = $signArgs + @('/d', 'Keystore Studio', '%1')
+          } } } }
+          $configPath = Join-Path $work 'tauri.signing.conf.json'
+          [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json -Depth 6), $utf8)
+
+          Add-Content $env:GITHUB_ENV "SIGN_TOOL=$($signTool.FullName)"
+          Add-Content $env:GITHUB_ENV "SIGN_DLIB=$dlib"
+          Add-Content $env:GITHUB_ENV "SIGN_METADATA=$metadataPath"
+          Add-Content $env:GITHUB_ENV "SIGN_CONFIG=$configPath"
+      - name: Sign in to Azure
+        if: env.SIGNING == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # Fetched now and cached by the Azure CLI, so it outlives the sign-in token while bundling.
+      - name: Get the signing token
+        if: env.SIGNING == 'true'
+        run: az account get-access-token --resource https://codesigning.azure.net --output none
       - name: Build Windows installers
-        run: pnpm tauri build --ci --target ${{ matrix.target }} --bundles nsis,msi --no-sign
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # @() keeps a single argument an array; splatting a plain string would split it.
+          $signing = @(if ($env:SIGNING -eq 'true') { '--config', $env:SIGN_CONFIG } else { '--no-sign' })
+          pnpm tauri bundle --ci --target $env:TARGET --bundles nsis,msi @signing
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bundling failed with exit code $LASTEXITCODE."
+          }
       - name: Package MSIX
         shell: pwsh
         env:
@@ -85,10 +204,24 @@ jobs:
           Copy-Item 'src-tauri/icons/128x128@2x.png' (Join-Path $assetsPath 'Square150x150Logo.png')
           Copy-Item 'src-tauri/icons/128x128.png' (Join-Path $assetsPath 'Square44x44Logo.png')
 
+          function Invoke-ArtifactSigning($file) {
+            & $env:SIGN_TOOL sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $env:SIGN_DLIB /dmdf $env:SIGN_METADATA /d 'Keystore Studio' $file
+            if ($LASTEXITCODE -ne 0) {
+              throw "SignTool failed with exit code $LASTEXITCODE for $file."
+            }
+          }
+
           $publisher = 'CN=Keystore Studio'
           $certificatePath = Join-Path $env:RUNNER_TEMP 'msix-signing.pfx'
           $hasCertificate = -not [string]::IsNullOrWhiteSpace($env:MSIX_CERTIFICATE_BASE64)
-          if ($hasCertificate) {
+          if ($env:SIGNING -eq 'true') {
+            # Tauri restores the unsigned executable after bundling, so the copy is signed here.
+            # The package's publisher must equal the signing certificate's subject exactly.
+            $packagedExe = Join-Path $packageRoot 'keystore-studio.exe'
+            Invoke-ArtifactSigning $packagedExe
+            $publisher = (Get-AuthenticodeSignature $packagedExe).SignerCertificate.Subject
+            $hasCertificate = $false
+          } elseif ($hasCertificate) {
             [IO.File]::WriteAllBytes($certificatePath, [Convert]::FromBase64String($env:MSIX_CERTIFICATE_BASE64))
             $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
               $certificatePath,
@@ -123,7 +256,9 @@ jobs:
             throw "MakeAppx failed with exit code $LASTEXITCODE."
           }
 
-          if ($hasCertificate) {
+          if ($env:SIGNING -eq 'true') {
+            Invoke-ArtifactSigning $outputPath
+          } elseif ($hasCertificate) {
             $signTool = Join-Path $makeAppx.Directory.FullName 'signtool.exe'
             if (-not (Test-Path $signTool)) {
               throw "SignTool.exe was not found at '$signTool'."
@@ -133,6 +268,21 @@ jobs:
               throw "SignTool failed with exit code $LASTEXITCODE."
             }
           }
+      - name: Check the signatures
+        if: env.SIGNING == 'true'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = "src-tauri/target/$env:TARGET/release/bundle"
+          $bad = 0
+          Get-ChildItem "$bundle/nsis/*.exe", "$bundle/msi/*.msi", "$bundle/msix/*.msix" | ForEach-Object {
+            $signature = Get-AuthenticodeSignature $_.FullName
+            Write-Host "$($signature.Status)  $($_.Name)  $($signature.SignerCertificate.Subject)"
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) { $bad++ }
+          }
+          if ($bad) { throw "$bad installer(s) lack a valid, timestamped signature." }
       - uses: actions/upload-artifact@v4
         with:
           name: keystore-studio-windows-${{ matrix.arch }}
