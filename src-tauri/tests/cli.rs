@@ -51,7 +51,16 @@ fn expiry_exit_codes_agree_with_openssl() {
         assert_eq!(r.code, expected, "{}{}", r.text(), r.err);
         assert!(r.text().contains("CN=cli.test"));
     }
-    openssl(dir, &["req", "-x509", "-newkey", "ed25519", "-nodes", "-keyout", "old.key", "-subj", "/CN=old", "-not_before", "20200101000000Z", "-not_after", "20200201000000Z", "-out", "old.pem"]);
+    // `openssl ca` takes fixed dates on every version; `req -not_after` needs OpenSSL 3.4.
+    let config = "[ca]\ndefault_ca=d\n[d]\ndatabase=index.txt\nnew_certs_dir=.\ndefault_md=sha256\nrand_serial=yes\npolicy=p\n[p]\ncommonName=supplied\n";
+    std::fs::write(dir.join("old.cnf"), config).unwrap();
+    std::fs::write(dir.join("index.txt"), "").unwrap();
+    openssl(dir, &["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "old.key"]);
+    openssl(dir, &["req", "-new", "-key", "old.key", "-subj", "/CN=old", "-out", "old.csr"]);
+    openssl(
+        dir,
+        &["ca", "-config", "old.cnf", "-batch", "-notext", "-selfsign", "-keyfile", "old.key", "-in", "old.csr", "-startdate", "20200101000000Z", "-enddate", "20200201000000Z", "-out", "old.pem"],
+    );
     let old = path(dir, "old.pem");
     let r = kstudio(&["check-expiry", &leaf, &old, "--days", "30", "--json"], "");
     assert_eq!(r.code, EXPIRED, "the worst result decides");

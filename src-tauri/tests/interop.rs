@@ -1852,7 +1852,12 @@ fn lint_findings_match_openssl_fixtures() {
         let found = ids(&sub_ca, "private");
         assert!(found.contains(&id), "{name}: {found:?}");
         // A leaf under it, so openssl judges it as the CA it claims to be.
-        write(dir, "under.ext", leaf("DNS:u.keystore-studio.org").as_bytes());
+        // OpenSSL 3.0 refuses `keyid` under an issuer without a key identifier; later versions omit it.
+        let mut under = leaf("DNS:u.keystore-studio.org");
+        if name == "noski" {
+            under = under.replace("authorityKeyIdentifier=keyid", "authorityKeyIdentifier=none");
+        }
+        write(dir, "under.ext", under.as_bytes());
         must(dir, "openssl", &["req", "-new", "-key", "ec.key", "-subj", "/CN=u.keystore-studio.org", "-out", "under.csr"]);
         must(dir, "openssl", &["x509", "-req", "-in", "under.csr", "-CA", &format!("{name}.pem"), "-CAkey", "ec.key", "-days", "30", "-extfile", "under.ext", "-out", "under.pem", "-set_serial", "7"]);
         let (ok, output) = run(dir, "openssl", &["verify", "-x509_strict", "-CAfile", "ca.pem", "-untrusted", &format!("{name}.pem"), "under.pem"]);
@@ -2403,6 +2408,8 @@ fn issuance_extensions_read_and_enforced_by_openssl() {
     ] {
         assert!(text.contains(needle), "{needle}:\n{text}");
     }
+    // OpenSSL 3.0 writes a Microsoft UPN as `UPN::value`, later versions as `UPN:value`.
+    let openssl_text = |name: &str| must(dir, "openssl", &["x509", "-in", name, "-noout", "-text"]).replace("UPN::", "UPN:");
     let parsed = &ca.certificate_chain[0];
     let value = |oid: &str| parsed.extensions.iter().find(|x| x.oid == oid).unwrap_or_else(|| panic!("{oid}")).value.clone();
     assert!(value("2.5.29.32").contains("1.3.6.1.4.1.99999.1 (CPS: https://pki.corp.example/cps)"), "{}", value("2.5.29.32"));
@@ -2418,7 +2425,7 @@ fn issuance_extensions_read_and_enforced_by_openssl() {
         e
     };
     let good = leaf("good", &["web.corp.example", "10.1.2.3", "ops@corp.example", "otherName:1.3.6.1.4.1.311.20.2.3;UTF8:alice@corp.example", "dirName:CN=Device 7, O=Keystore Studio, C=US"], true);
-    let text = must(dir, "openssl", &["x509", "-in", "good.pem", "-noout", "-text"]);
+    let text = openssl_text("good.pem");
     for needle in ["UPN:alice@corp.example", "DirName:/C=US/O=Keystore Studio/CN=Device 7", "DNS:web.corp.example", "TLS Feature", "status_request"] {
         assert!(text.contains(needle), "{needle}:\n{text}");
     }
@@ -2458,7 +2465,7 @@ fn issuance_extensions_read_and_enforced_by_openssl() {
     .unwrap();
     let issued = ops::sign_csr(&input, &ca).unwrap();
     write(dir, "csr.pem", issued.certificate.pem.as_bytes());
-    let text = must(dir, "openssl", &["x509", "-in", "csr.pem", "-noout", "-text"]);
+    let text = openssl_text("csr.pem");
     for needle in ["UPN:bob@corp.example", "Policy: 1.3.6.1.4.1.99999.3", "status_request", "1.3.6.1.4.1.99999.4: critical"] {
         assert!(text.contains(needle), "{needle}:\n{text}");
     }

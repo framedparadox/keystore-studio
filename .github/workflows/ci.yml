@@ -50,4 +50,5 @@ jobs:
       - run: pnpm build
       # After `pnpm build`: the Tauri macros read the built frontend.
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+      # Every failing test file is reported, not only the first.
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets --no-fail-fast
