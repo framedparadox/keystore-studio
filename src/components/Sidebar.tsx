@@ -17,12 +17,14 @@ import {
   Moon,
   Package,
   PanelLeftClose,
+  PanelLeftOpen,
   Repeat,
   SearchCode,
   ShieldCheck,
   Sun,
   TerminalSquare,
   Wrench,
+  Briefcase,
 } from "lucide-react";
 import type { TabType } from "../types/crypto";
 import { useStore } from "../state/store";
@@ -34,7 +36,7 @@ import { IconButton } from "./ui";
 import { useTerminal } from "./Terminal";
 import { showSettingsSection } from "../views/SettingsView";
 
-type NavItem = { id: TabType; label: string; icon: React.ElementType; shortcut: string };
+type NavItem = { id: TabType; label: string; icon: React.ElementType; shortcut?: string };
 
 export const ConvertIcon: React.FC<React.HTMLAttributes<HTMLSpanElement>> = ({ className, ...props }) => (
   <span
@@ -63,6 +65,8 @@ export const NAV_GROUPS: { label?: string; items: NavItem[] }[] = [
     items: [
       { id: "examine", label: "Examine", icon: SearchCode, shortcut: "4" },
       { id: "ca_signing", label: "CA & Signing", icon: FileSignature, shortcut: "5" },
+      // No number is left for it: Ctrl+K reaches it.
+      { id: "toolbox", label: "Toolbox", icon: Briefcase },
       { id: "convert", label: "Convert", icon: ConvertIcon, shortcut: "9" },
     ],
   },
@@ -83,6 +87,7 @@ export const PAGE_TITLES: Record<TabType, string> = {
   examine: "Examine",
   ca_signing: "CA & Signing",
   convert: "Convert",
+  toolbox: "Toolbox",
   scanner: "Security audit",
   vault: "Vault",
   settings: "Settings",
@@ -133,7 +138,7 @@ export const useSidebarCollapsed = () => {
 };
 
 export const Sidebar: React.FC<{ collapsed: boolean; onCollapse: () => void; onExpand: () => void }> = ({ collapsed, onCollapse, onExpand }) => {
-  const { tab, setTab, keystores, certificates, workspaces, vault, convertMode, openConverter, settings, updateSettings } = useStore();
+  const { tab, setTab, keystores, certificates, workspaces, vault, convertMode, openConverter, openToolbox, settings, updateSettings } = useStore();
   const { toggle: toggleTerminal } = useTerminal();
   const system = useSyncExternalStore(watchSystemTheme, systemTheme, () => "light" as const);
   const theme = resolveTheme(settings.theme, system);
@@ -165,15 +170,16 @@ export const Sidebar: React.FC<{ collapsed: boolean; onCollapse: () => void; onE
           if (isConvert) {
             openConverter(null);
             setConvertOpen((open) => collapsed ? true : !open);
-          } else setTab(item.id);
+          } else if (item.id === "toolbox") openToolbox(null);
+          else setTab(item.id);
         }}
         aria-current={active ? "page" : undefined}
         aria-expanded={isConvert && !collapsed ? convertOpen : undefined}
         // Collapsed, the visible label is hidden, so the button is named here (not by its tooltip,
         // which carries the shortcut text); the shortcut itself is announced from aria-keyshortcuts.
         aria-label={collapsed ? (item.id === "vault" && vault.exists ? `Vault, ${vault.unlocked ? "unlocked" : "locked"}` : item.label) : undefined}
-        aria-keyshortcuts={`Control+${item.shortcut}`}
-        title={shortcutLabel(`${item.label} (Ctrl+${item.shortcut})${item.id === "vault" && vault.exists ? ` — ${vaultStatus}` : ""}`)}
+        aria-keyshortcuts={item.shortcut ? `Control+${item.shortcut}` : undefined}
+        title={shortcutLabel(`${item.label}${item.shortcut ? ` (Ctrl+${item.shortcut})` : ""}${item.id === "vault" && vault.exists ? ` — ${vaultStatus}` : ""}`)}
         data-testid={`nav-${item.id}`}
         className={clsx(
           "w-full h-8 rounded-control flex items-center text-[13px] transition cursor-pointer overflow-hidden px-3 gap-2.5",
@@ -263,34 +269,40 @@ export const Sidebar: React.FC<{ collapsed: boolean; onCollapse: () => void; onE
           </div>
         ))}
       </nav>
-      <div className="shell-accent shrink-0 px-3.5 pb-3">
+      <div className="shell-accent shrink-0 px-3 pb-3">
         <div className="w-1/2 mx-auto border-t border-line" role="separator" />
-        <div className="flex items-center pt-2 justify-between overflow-hidden">
-          {collapsed ? (
-            <IconButton icon={ChevronRight} label="Expand sidebar" onClick={onExpand} className="!w-9 !h-9" data-testid="sidebar-expand" />
-          ) : (
-            <IconButton icon={PanelLeftClose} label="Collapse sidebar" onClick={onCollapse} className="!w-9 !h-9" data-testid="sidebar-collapse" />
+        {/* One toggle at one place, in both states: under the nav icons, 32px from the left edge, so
+            it neither jumps nor slides while the width animates. The other controls are clipped away. */}
+        <div className="flex items-center pt-2 gap-1">
+          <IconButton
+            icon={collapsed ? PanelLeftOpen : PanelLeftClose}
+            label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            onClick={collapsed ? onExpand : onCollapse}
+            className="!w-9 !h-9 shrink-0 ml-0.5"
+            data-testid={collapsed ? "sidebar-expand" : "sidebar-collapse"}
+          />
+          {!collapsed && (
+            <div className="flex flex-1 items-center justify-evenly">
+              <IconButton
+                icon={theme === "dark" ? Sun : Moon}
+                label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+                onClick={() => updateSettings({ theme: theme === "dark" ? "light" : "dark" })}
+                className="!w-9 !h-9"
+                data-testid="sidebar-theme"
+              />
+              <IconButton
+                icon={Wrench}
+                label="Tools"
+                onClick={() => {
+                  showSettingsSection("tools");
+                  setTab("settings");
+                }}
+                className="!w-9 !h-9"
+                data-testid="sidebar-tools"
+              />
+              <IconButton icon={TerminalSquare} label={shortcutLabel("Terminal (Ctrl+`)")} onClick={toggleTerminal} className="!w-9 !h-9" data-testid="sidebar-terminal" />
+            </div>
           )}
-          <div inert={collapsed} className={clsx("flex flex-1 items-center justify-evenly transition-opacity duration-150", collapsed && "opacity-0")}>
-            <IconButton
-              icon={theme === "dark" ? Sun : Moon}
-              label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-              onClick={() => updateSettings({ theme: theme === "dark" ? "light" : "dark" })}
-              className="!w-9 !h-9"
-              data-testid="sidebar-theme"
-            />
-            <IconButton
-              icon={Wrench}
-              label="Tools"
-              onClick={() => {
-                showSettingsSection("tools");
-                setTab("settings");
-              }}
-              className="!w-9 !h-9"
-              data-testid="sidebar-tools"
-            />
-            <IconButton icon={TerminalSquare} label={shortcutLabel("Terminal (Ctrl+`)")} onClick={toggleTerminal} className="!w-9 !h-9" data-testid="sidebar-terminal" />
-          </div>
         </div>
       </div>
     </aside>

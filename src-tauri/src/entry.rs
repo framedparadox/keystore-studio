@@ -21,6 +21,7 @@ fn assess_certificate_entry(entry: &KeystoreEntry) -> Vec<String> {
         _ => {}
     }
     if let Some(leaf) = entry.certificate_chain.first() {
+        reasons.extend(leaf.key_weaknesses.iter().cloned());
         let sig = leaf.signature_algorithm.to_ascii_uppercase();
         // A trust anchor's self-signature is never checked, so a SHA-1 root is not a weakness.
         if !leaf.self_signed && (sig.starts_with("SHA1") || sig.starts_with("MD5") || sig.starts_with("MD2")) {
@@ -32,6 +33,11 @@ fn assess_certificate_entry(entry: &KeystoreEntry) -> Vec<String> {
 
 fn assess_secret(algorithm: &str, bits: u32) -> Vec<String> {
     let mut reasons = Vec::new();
+    // A password stored with `keytool -importpass` is not a cipher key: Java's name for the entry
+    // says nothing about how strong the password is, or how the keystore protects it.
+    if algorithm == crate::pkcs12::PASSWORD_ALGORITHM {
+        return reasons;
+    }
     let upper = algorithm.to_ascii_uppercase().replace('-', "");
     if upper.starts_with("DES") || upper == "TRIPLEDES" || upper == "RC2" || upper == "RC4" || upper == "ARCFOUR" || upper == "BLOWFISH" {
         reasons.push(format!("{algorithm} is a deprecated cipher"));
@@ -172,7 +178,7 @@ pub fn secret_key_entry(alias: &str, algorithm: &str, key: &[u8], creation_ts: O
         entry_type: "SecretKey".into(),
         key_size: bits,
         creation_date: fmt_date(creation_ts.unwrap_or_else(now_ts)),
-        subject: format!("{algorithm} {bits}-bit secret key"),
+        subject: if algorithm == crate::pkcs12::PASSWORD_ALGORITHM { "Stored password".into() } else { format!("{algorithm} {bits}-bit secret key") },
         sha256_fingerprint: colon_hex(&sha256(key)),
         sha1_fingerprint: colon_hex(&sha1(key)),
         secret_key_hex: Some(upper_hex(key)),

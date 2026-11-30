@@ -42,10 +42,10 @@ export const CONVERTERS: ConverterInfo[] = [
     id: "private_key",
     title: "Private key format",
     nav: "Private key format",
-    short: "PKCS#8 · PKCS#1 · OpenSSH · JWK",
+    short: "PKCS#8 · PKCS#1 · OpenSSH · PuTTY · JWK",
     description: "Change how a private key is encoded, or add and remove its password.",
-    from: "PKCS#8 (incl. scrypt, PBES1), PKCS#1, SEC1, DSA, OpenSSL encrypted PEM, OpenSSH, JWK",
-    to: "PKCS#8, encrypted PKCS#8 (AES or legacy 3DES), PKCS#1 / SEC1, OpenSSH, JWK",
+    from: "PKCS#8 (incl. scrypt, PBES1), PKCS#1, SEC1, DSA, OpenSSL encrypted PEM, OpenSSH, PuTTY .ppk, JWK",
+    to: "PKCS#8, encrypted PKCS#8 (AES or legacy 3DES), PKCS#1 / SEC1, OpenSSH, PuTTY .ppk, JWK",
   },
   {
     id: "public_key",
@@ -53,7 +53,7 @@ export const CONVERTERS: ConverterInfo[] = [
     nav: "Public key",
     short: "PEM · OpenSSH · SSH2 · JWK",
     description: "Extract the public key from a certificate, CSR or private key, or re-encode one.",
-    from: "Certificate, CSR, private key, PEM, DER, OpenSSH, SSH2 (RFC 4716), JWK",
+    from: "Certificate, CSR, private key, PEM, DER, OpenSSH, SSH2 (RFC 4716), PuTTY .ppk, JWK",
     to: "PEM, DER, PKCS#1, OpenSSH, SSH2, JWK",
   },
   {
@@ -117,6 +117,7 @@ export const CERT_OUTPUTS: OutputTarget[] = [
   { value: "pkcs7_pem", label: "PKCS#7 bundle, PEM (.p7b)", hint: "A chain for Windows, IIS and Java.", ext: "p7b", text: true },
   { value: "pkcs7_der", label: "PKCS#7 bundle, DER (.p7b / .p7c)", hint: "Binary form of the same bundle.", ext: "p7b", text: false },
   { value: "pkipath", label: "PkiPath (.pkipath)", hint: "Java CertPath encoding, trust anchor first.", ext: "pkipath", text: false },
+  { value: "text", label: "Text description (.txt)", hint: "Every field written out, in the layout of openssl x509 -text.", ext: "txt", text: true },
 ];
 
 export const KEY_OUTPUTS: OutputTarget[] = [
@@ -124,6 +125,9 @@ export const KEY_OUTPUTS: OutputTarget[] = [
   { value: "pkcs8_encrypted_pem", label: "Encrypted PKCS#8, PEM", hint: "BEGIN ENCRYPTED PRIVATE KEY, AES-256.", ext: "key", text: true, sensitive: true, needsPassword: true },
   { value: "traditional_pem", label: "PKCS#1 / SEC1, PEM", hint: "BEGIN RSA / EC PRIVATE KEY, for older tools.", ext: "key", text: true, sensitive: true },
   { value: "openssh", label: "OpenSSH", hint: "BEGIN OPENSSH PRIVATE KEY, as ssh-keygen writes it. Encrypted when a password is set.", ext: "key", text: true, sensitive: true, optionalPassword: true },
+  { value: "ppk", label: "PuTTY (.ppk v3)", hint: "For PuTTY 0.75 and later and WinSCP. Encrypted when a password is set.", ext: "ppk", text: true, sensitive: true, optionalPassword: true },
+  { value: "ppk2", label: "PuTTY (.ppk v2)", hint: "For PuTTY older than 0.75. Weak password protection.", ext: "ppk", text: true, sensitive: true, optionalPassword: true },
+  { value: "pvk", label: "Microsoft PVK (RSA only)", hint: "For old Windows code-signing tools. Encrypted with weak RC4 when a password is set.", ext: "pvk", text: false, sensitive: true, optionalPassword: true },
   { value: "pkcs8_encrypted_3des_pem", label: "Encrypted PKCS#8, legacy 3DES", hint: "PBE-SHA1-3DES, for Java 8 and readers without PBES2.", ext: "key", text: true, sensitive: true, needsPassword: true },
   { value: "pkcs8_der", label: "PKCS#8, DER", hint: "Binary PKCS#8 (.der / .p8).", ext: "der", text: false, sensitive: true },
   { value: "pkcs8_encrypted_der", label: "Encrypted PKCS#8, DER", hint: "Binary, AES-256.", ext: "der", text: false, sensitive: true, needsPassword: true },
@@ -190,6 +194,8 @@ export function cliHint(converter: ConverterId, target: string, input?: string |
           return `openssl crl2pkcs7 -nocrl -certfile ${src} -out ${out("p7b")}`;
         case "pkcs7_der":
           return `openssl crl2pkcs7 -nocrl -certfile ${src} -outform DER -out ${out("p7b")}`;
+        case "text":
+          return `openssl x509 -in ${src} -noout -text > ${out("txt")}`;
         default:
           return null;
       }
@@ -212,6 +218,13 @@ export function cliHint(converter: ConverterId, target: string, input?: string |
           return `openssl pkey -in ${src} -traditional -outform DER -out ${out}`;
         case "pkcs8_encrypted_3des_pem":
           return `openssl pkcs8 -topk8 -v1 PBE-SHA1-3DES -in ${src} -out ${out}`;
+        case "pvk":
+          // openssl keeps the PVK key derivation in its legacy provider; this form is unencrypted.
+          return `openssl rsa -in ${src} -outform PVK -pvk-none -out ${out}`;
+        case "ppk":
+          return `puttygen ${src} -O private -o ${out}`;
+        case "ppk2":
+          return `puttygen ${src} -O private --ppk-param version=2 -o ${out}`;
         case "openssh":
           // ssh-keygen rewrites a key file in its own format when it changes the passphrase.
           return `cp ${src} ${out} && ssh-keygen -p -f ${out}`;

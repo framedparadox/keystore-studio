@@ -1,0 +1,253 @@
+# Builds every installer. It publishes nothing: release-download.yml and release-to-other-repo.yml
+# call it and publish the artifacts it uploads.
+#
+#   Windows  x64, x86           .exe (NSIS), .msi, .msix
+#   macOS    Apple silicon, x64 .dmg, .pkg, .app.zip
+#   Linux    x86_64, ARM64      .deb, .rpm, .AppImage, .tar.gz, Arch package, Flatpak, Snap
+#
+# The last job fails unless every one of those files exists, so a release is never missing one.
+name: Build installers
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag; empty for a build from a branch
+        required: false
+        type: string
+    secrets:
+      MSIX_CERTIFICATE_BASE64:
+        required: false
+      MSIX_CERTIFICATE_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: x86
+            target: i686-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.target }}
+      - run: pnpm install --frozen-lockfile
+      - name: Build Windows installers
+        run: pnpm tauri build --ci --target ${{ matrix.target }} --bundles nsis,msi --no-sign
+      - name: Package MSIX
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          MSIX_CERTIFICATE_BASE64: ${{ secrets.MSIX_CERTIFICATE_BASE64 }}
+          MSIX_CERTIFICATE_PASSWORD: ${{ secrets.MSIX_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $versionSource = $env:RELEASE_TAG
+          if (-not $versionSource) {
+            $versionSource = (Get-Content 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
+          }
+          if ($versionSource -notmatch '^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$') {
+            throw "Release tag '$versionSource' must contain a semantic version such as v1.2.3."
+          }
+          $msixVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+          $releasePath = "src-tauri/target/$env:TARGET/release"
+
+          $packageRoot = Join-Path $env:RUNNER_TEMP 'keystore-studio-msix'
+          $assetsPath = Join-Path $packageRoot 'Assets'
+          New-Item -ItemType Directory -Path $assetsPath -Force | Out-Null
+          Copy-Item "$releasePath/keystore-studio.exe" $packageRoot
+          Get-ChildItem $releasePath -Filter '*.dll' -File |
+            Copy-Item -Destination $packageRoot
+          Copy-Item 'src-tauri/icons/128x128@2x.png' (Join-Path $assetsPath 'StoreLogo.png')
+          Copy-Item 'src-tauri/icons/128x128@2x.png' (Join-Path $assetsPath 'Square150x150Logo.png')
+          Copy-Item 'src-tauri/icons/128x128.png' (Join-Path $assetsPath 'Square44x44Logo.png')
+
+          $publisher = 'CN=Keystore Studio'
+          $certificatePath = Join-Path $env:RUNNER_TEMP 'msix-signing.pfx'
+          $hasCertificate = -not [string]::IsNullOrWhiteSpace($env:MSIX_CERTIFICATE_BASE64)
+          if ($hasCertificate) {
+            [IO.File]::WriteAllBytes($certificatePath, [Convert]::FromBase64String($env:MSIX_CERTIFICATE_BASE64))
+            $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
+              $certificatePath,
+              $env:MSIX_CERTIFICATE_PASSWORD
+            )
+            $publisher = $certificate.Subject
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:MSIX_CERTIFICATE_PASSWORD)) {
+            throw 'MSIX_CERTIFICATE_PASSWORD is set but MSIX_CERTIFICATE_BASE64 is missing.'
+          }
+
+          $manifest = Get-Content 'src-tauri/msix/AppxManifest.xml' -Raw
+          $manifest = $manifest.Replace('__VERSION__', $msixVersion)
+          $manifest = $manifest.Replace('__ARCH__', $env:ARCH)
+          $manifest = $manifest.Replace('__PUBLISHER__', [Security.SecurityElement]::Escape($publisher))
+          [IO.File]::WriteAllText(
+            (Join-Path $packageRoot 'AppxManifest.xml'),
+            $manifest,
+            [Text.UTF8Encoding]::new($false)
+          )
+
+          $makeAppx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $makeAppx) {
+            throw 'MakeAppx.exe was not found in the installed Windows SDK.'
+          }
+
+          $outputPath = "$releasePath/bundle/msix/KeystoreStudio_${msixVersion}_$env:ARCH.msix"
+          New-Item -ItemType Directory -Path (Split-Path $outputPath) -Force | Out-Null
+          & $makeAppx.FullName pack /d $packageRoot /p $outputPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "MakeAppx failed with exit code $LASTEXITCODE."
+          }
+
+          if ($hasCertificate) {
+            $signTool = Join-Path $makeAppx.Directory.FullName 'signtool.exe'
+            if (-not (Test-Path $signTool)) {
+              throw "SignTool.exe was not found at '$signTool'."
+            }
+            & $signTool sign /fd SHA256 /f $certificatePath /p $env:MSIX_CERTIFICATE_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $outputPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "SignTool failed with exit code $LASTEXITCODE."
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keystore-studio-windows-${{ matrix.arch }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+            src-tauri/target/${{ matrix.target }}/release/bundle/msix/*.msix
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    # Both are built on Apple silicon; the Intel build is cross-compiled.
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.target }}
+      - run: pnpm install --frozen-lockfile
+      # Signed ad hoc: see the header of the script for Developer ID signing and notarization.
+      - name: Build macOS installers
+        run: scripts/installers/build-macos.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keystore-studio-macos-${{ matrix.arch }}
+          path: installers/macos/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    # Each architecture builds natively. The packages are built inside an Ubuntu 22.04 container
+    # (scripts/installers/linux/Dockerfile) so they run on 22.04 and newer; the Snap is built on
+    # the 24.04 runner itself, which matches its core24 base.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build Linux packages
+        run: scripts/installers/build-linux.sh ${{ matrix.arch }}
+      - name: Build Snap
+        run: scripts/installers/build-snap.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keystore-studio-linux-${{ matrix.arch }}
+          path: installers/linux/*
+          if-no-files-found: error
+
+  complete:
+    name: Every installer is present
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: keystore-studio-*
+          merge-multiple: true
+      - name: Check the installer list
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=(
+            # Windows
+            '*_x64-setup.exe' '*_x64_en-US.msi' 'KeystoreStudio_*_x64.msix'
+            '*_x86-setup.exe' '*_x86_en-US.msi' 'KeystoreStudio_*_x86.msix'
+            # macOS
+            '*_aarch64.dmg' '*_aarch64.pkg' '*_aarch64.app.zip'
+            '*_x64.dmg' '*_x64.pkg' '*_x64.app.zip'
+            # Linux x86_64
+            '*_amd64.deb' '*.x86_64.rpm' '*_amd64.AppImage' '*-linux-x86_64.tar.gz'
+            '*-x86_64.pkg.tar.zst' '*_x86_64.flatpak' '*_amd64.snap'
+            # Linux ARM64
+            '*_arm64.deb' '*.aarch64.rpm' '*_aarch64.AppImage' '*-linux-aarch64.tar.gz'
+            '*-aarch64.pkg.tar.zst' '*_aarch64.flatpak' '*_arm64.snap'
+          )
+          missing=0
+          for pattern in "${expected[@]}"; do
+            found="$(find release-assets -type f -name "$pattern")"
+            if [[ -z "$found" ]]; then
+              echo "::error::no installer matches $pattern"
+              missing=1
+            else
+              echo "$found"
+            fi
+          done
+          exit "$missing"

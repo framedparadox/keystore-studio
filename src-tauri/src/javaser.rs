@@ -303,7 +303,7 @@ fn put_utf(out: &mut Vec<u8>, s: &str) {
 const UID_SEALED_OBJECT_FOR_KEY_PROTECTOR: u64 = 0xCD57_CA59_E730_BB53;
 const UID_SEALED_OBJECT: u64 = 0x3E36_3DA6_C3B7_5470;
 const UID_BYTE_ARRAY: u64 = 0xACF3_17F8_0608_54E0;
-const UID_SECRET_KEY_SPEC: u64 = 0x5B47_0B66_E230_2619;
+const UID_SECRET_KEY_SPEC: u64 = 0x5B47_0B66_E230_614D;
 
 /// Serialized `javax.crypto.spec.SecretKeySpec(key, algorithm)`.
 pub fn write_secret_key_spec(algorithm: &str, key: &[u8]) -> Vec<u8> {

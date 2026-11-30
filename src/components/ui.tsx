@@ -471,6 +471,9 @@ export const SearchInput: React.FC<{
     <Search className="w-4 h-4 text-subtle absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden />
     <input
       type="search"
+      spellCheck={false}
+      autoCorrect="off"
+      autoCapitalize="off"
       value={value}
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
@@ -500,7 +503,7 @@ export function Segmented<T extends string>({
 }: {
   value: T;
   onChange: (v: T) => void;
-  options: { value: T; label: React.ReactNode; count?: number }[];
+  options: { value: T; label: React.ReactNode; count?: number; testId?: string }[];
   label: string;
 }) {
   return (
@@ -513,6 +516,7 @@ export function Segmented<T extends string>({
             type="button"
             role="tab"
             aria-selected={active}
+            data-testid={o.testId}
             onClick={() => onChange(o.value)}
             className={clsx(
               "h-7 px-2.5 rounded-control text-[13px] font-medium inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap",
@@ -647,6 +651,15 @@ interface DataTableProps<T> {
   label: string;
   /** Fill the parent's height and scroll the body under a sticky header. */
   fill?: boolean;
+  /**
+   * Rows that belong together (certificates from one file). Sorting moves a group as one and
+   * keeps its own order; groups are tinted alternately, and hovering one row lights its group.
+   */
+  groupKey?: (row: T) => string;
+  /** Alternate row backgrounds. */
+  striped?: boolean;
+  /** Rows given the bundle background instead of the usual one. A selected row still shows as selected. */
+  tinted?: (row: T) => boolean;
 }
 
 // Container queries (the table's wrapper is an @container). Tailwind needs the literal names.
@@ -671,25 +684,43 @@ export function DataTable<T>({
   footer,
   label,
   fill,
+  groupKey,
+  striped,
+  tinted,
 }: DataTableProps<T>) {
   const [sort, setSort] = useState(initialSort ?? null);
+  const [hoverGroup, setHoverGroup] = useState<string | null>(null);
 
   const sorted = useMemo(() => {
     if (!sort) return rows;
     const col = columns.find((c) => c.id === sort.id);
     if (!col?.sortValue) return rows;
     const get = col.sortValue;
-    const out = [...rows].sort((a, b) => {
-      const va = get(a);
-      const vb = get(b);
+    const compare = (va: string | number | null, vb: string | number | null) => {
       if (va === vb) return 0;
       if (va === null) return 1; // nulls last regardless of direction
       if (vb === null) return -1;
       const cmp = typeof va === "number" && typeof vb === "number" ? va - vb : String(va).localeCompare(String(vb));
       return sort.dir === "asc" ? cmp : -cmp;
-    });
-    return out;
-  }, [rows, columns, sort]);
+    };
+    if (!groupKey) return [...rows].sort((a, b) => compare(get(a), get(b)));
+    // A group sorts by its first member in the chosen direction; its rows keep their own order.
+    const groups = new Map<string, T[]>();
+    for (const r of rows) {
+      const k = groupKey(r);
+      const g = groups.get(k);
+      if (g) g.push(r);
+      else groups.set(k, [r]);
+    }
+    const lead = (g: T[]) => g.map(get).sort(compare)[0] ?? null;
+    return [...groups.values()].sort((a, b) => compare(lead(a), lead(b))).flat();
+  }, [rows, columns, sort, groupKey]);
+  // Alternate tint by group, counted in the order shown.
+  const groupIndex = useMemo(() => {
+    const index = new Map<string, number>();
+    if (groupKey) for (const r of sorted) if (!index.has(groupKey(r))) index.set(groupKey(r), index.size);
+    return index;
+  }, [sorted, groupKey]);
 
   const toggleSort = (id: string) =>
     setSort((s) => (s?.id === id ? { id, dir: s.dir === "asc" ? "desc" : "asc" } : { id, dir: "asc" }));
@@ -741,12 +772,20 @@ export function DataTable<T>({
             </tr>
           </thead>
           <tbody>
-            {sorted.map((row) => {
+            {sorted.map((row, rowIndex) => {
               const key = rowKey(row);
               const selected = selectedKey === key;
+              const group = groupKey?.(row);
+              const groupOdd = group !== undefined && (groupIndex.get(group) ?? 0) % 2 === 1;
+              const groupHovered = group !== undefined && hoverGroup === group;
+              // A firmer line closes each group, so a file's rows read as one block.
+              const groupEnds = group !== undefined && rowIndex < sorted.length - 1 && groupKey!(sorted[rowIndex + 1]) !== group;
               return (
                 <tr
                   key={key}
+                  data-group={group !== undefined ? groupIndex.get(group) : undefined}
+                  onMouseEnter={group !== undefined ? () => setHoverGroup(group) : undefined}
+                  onMouseLeave={group !== undefined ? () => setHoverGroup((g) => (g === group ? null : g)) : undefined}
                   onClick={onRowClick ? () => onRowClick(row) : undefined}
                   onKeyDown={
                     onRowClick
@@ -760,7 +799,8 @@ export function DataTable<T>({
                   className={clsx(
                     "group transition-colors",
                     onRowClick && "cursor-pointer",
-                    selected ? "bg-brand-tint" : "hover:bg-surface-2",
+                    selected ? "bg-brand-tint" : tinted?.(row) ? (group === undefined ? "bg-bundle hover:bg-bundle-hover" : groupHovered ? "bg-bundle-hover" : "bg-bundle") : group === undefined ? (striped ? clsx("hover:bg-surface-3", rowIndex % 2 === 1 && "bg-surface-2") : "hover:bg-surface-2") : groupHovered ? "bg-surface-3" : groupOdd ? "bg-surface-2" : undefined,
+                    groupEnds && "[&>td]:border-line-strong",
                     rowClassName?.(row)
                   )}
                 >
@@ -918,7 +958,11 @@ export const Modal: React.FC<{
   /** While true the dialog cannot be dismissed (an operation is running). */
   busy?: boolean;
   testId?: string;
-}> = ({ open, onClose, title, description, icon: Icon, size = "md", footer, children, busy, testId }) => {
+  /** Keep one height whatever the content, so switching tabs inside does not resize the window. */
+  fixedHeight?: boolean;
+  bodyClassName?: string;
+  footerClassName?: string;
+}> = ({ open, onClose, title, description, icon: Icon, size = "md", footer, children, busy, testId, fixedHeight, bodyClassName, footerClassName }) => {
   const panel = useRef<HTMLDivElement>(null);
   const stackId = useRef(0);
   const titleId = useFieldId();
@@ -956,7 +1000,9 @@ export const Modal: React.FC<{
     const onKey = (e: KeyboardEvent) => {
       if (!isTopModal(stackId.current)) return;
       if (e.key === "Escape") {
-        e.stopPropagation();
+        // Immediate: closing this dialog can make the one below it the top one before its own
+        // listener on the same event runs, which would close both.
+        e.stopImmediatePropagation();
         close();
       } else if (e.key === "Tab" && panel.current) {
         trapTab(e, panel.current);
@@ -989,7 +1035,7 @@ export const Modal: React.FC<{
         aria-describedby={description ? descriptionId : undefined}
         tabIndex={-1}
         data-testid={testId}
-        className={clsx("w-full bg-surface rounded-panel border border-line shadow-pop flex flex-col max-h-[90vh] outline-none", modalSizes[size])}
+        className={clsx("w-full bg-surface rounded-panel border border-line shadow-pop flex flex-col max-h-[90vh] outline-none", fixedHeight && "h-[min(760px,90vh)]", modalSizes[size])}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3 px-6 pt-5 pb-4 border-b border-line">
@@ -1012,8 +1058,8 @@ export const Modal: React.FC<{
           </div>
           <IconButton icon={X} label="Close" onClick={close} disabled={busy} />
         </div>
-        <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
-        {footer && <div className="px-6 py-4 border-t border-line bg-surface-2 rounded-b-panel flex justify-end gap-2">{footer}</div>}
+        <div className={clsx("flex-1 min-h-0 overflow-y-auto px-6 py-5", bodyClassName)}>{children}</div>
+        {footer && <div className={clsx("shrink-0 px-6 py-4 border-t border-line bg-surface-2 rounded-b-panel flex justify-end gap-2", footerClassName)}>{footer}</div>}
       </div>
     </div>
   );
@@ -1257,7 +1303,7 @@ export const TextInput: React.FC<React.InputHTMLAttributes<HTMLInputElement> & {
   ...rest
 }) => {
   const fid = useFieldId(id);
-  const input = <input id={fid} {...rest} className={clsx("field", error && "!border-danger", className)} aria-invalid={!!error || undefined} />;
+  const input = <input id={fid} spellCheck={false} autoCorrect="off" autoCapitalize="off" {...rest} className={clsx("field", error && "!border-danger", className)} aria-invalid={!!error || undefined} />;
   return label ? (
     <Field label={label} hint={hint} error={error} htmlFor={fid}>
       {input}
@@ -1513,15 +1559,16 @@ export const PathText: React.FC<{ path: string; className?: string; copy?: boole
   );
 };
 
-export const CodeBlock: React.FC<{ label?: React.ReactNode; value: string; maxHeight?: number; actions?: React.ReactNode; wrap?: boolean; testId?: string }> = ({
+export const CodeBlock: React.FC<{ label?: React.ReactNode; value: string; maxHeight?: number; actions?: React.ReactNode; wrap?: boolean; testId?: string; fill?: boolean }> = ({
   label,
   value,
   maxHeight = 260,
   actions,
   wrap,
   testId,
+  fill = false,
 }) => (
-  <div>
+  <div className={clsx(fill && "flex flex-col flex-1 min-h-0")}>
     {(label || actions) && (
       <div className="flex items-center justify-between mb-1.5 gap-2">
         <span className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-faint">{label}</span>
@@ -1533,9 +1580,11 @@ export const CodeBlock: React.FC<{ label?: React.ReactNode; value: string; maxHe
     )}
     <pre
       data-testid={testId}
-      style={{ maxHeight }}
+      tabIndex={fill ? 0 : undefined}
+      style={fill ? undefined : { maxHeight }}
       className={clsx(
         "bg-term-bg text-term-fg p-3.5 rounded-control font-mono text-[11.5px] leading-relaxed overflow-auto select-text",
+        fill && "flex-1 min-h-0",
         wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre"
       )}
     >

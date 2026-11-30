@@ -3,6 +3,7 @@
 //   pnpm tauri build --debug --no-bundle
 //   xvfb-run -a node e2e/app.e2e.mjs        (Linux; needs tauri-driver and WebKitWebDriver)
 //
+// Needs an app built with the `e2e` cargo feature (`pnpm test:e2e` does that).
 // Native file dialogs are the only thing scripted: with KEYSTORE_STUDIO_E2E=1 the app takes dialog
 // answers from window.__xksStub (paths in a temporary directory). Everything else is the real
 // application, and the files it writes are verified with keytool and openssl.
@@ -242,8 +243,7 @@ async function run() {
     await clickButton("Close");
     await openRowMenu("api");
     await click(tid("menu-export"));
-    const select = await find(tid("export-format"));
-    for (const o of await select.findElements(By.css("option"))) if ((await o.getAttribute("value")) === "chain_pem") await o.click();
+    await click(tid("export-format-chain_pem"));
     await queueSave(chain);
     await click(tid("export-run"));
     await toast();

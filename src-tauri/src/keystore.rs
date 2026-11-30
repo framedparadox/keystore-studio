@@ -194,6 +194,8 @@ pub fn open(path: &str, password: &str, key_passwords: &HashMap<String, String>)
         entries,
         notes,
         omitted_entries: omitted,
+        // Without the password: no key derivation is repeated just to describe the file.
+        container: crate::container::report(&bytes, None).ok(),
     })
 }
 

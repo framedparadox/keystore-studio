@@ -33,38 +33,101 @@ fn header(key: &str, value: &str) -> String {
     out
 }
 
-/// Keeps the main attributes of an existing manifest (re-wrapped), dropping per-entry sections.
-fn main_section(existing: Option<&str>) -> String {
-    let mut attrs: Vec<(String, String)> = Vec::new();
-    if let Some(text) = existing {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut logical: Vec<String> = Vec::new();
-        for line in normalized.lines() {
-            if line.is_empty() {
-                break;
-            }
-            if let Some(cont) = line.strip_prefix(' ') {
-                if let Some(last) = logical.last_mut() {
-                    last.push_str(cont);
-                }
-            } else {
-                logical.push(line.to_string());
-            }
+/// Attributes of one manifest section, in file order.
+type Attributes = Vec<(String, String)>;
+
+/// The sections of an existing manifest, continuation lines joined. The first is the main
+/// section. Lines are joined as bytes: a continuation may split a multi-byte character.
+fn parse_manifest(data: &[u8]) -> Vec<Attributes> {
+    let mut sections = Vec::new();
+    let mut logical: Vec<Vec<u8>> = Vec::new();
+    let mut finish = |logical: &mut Vec<Vec<u8>>, main: bool| {
+        let attrs: Attributes = logical.drain(..).filter_map(|l| String::from_utf8_lossy(&l).split_once(": ").map(|(k, v)| (k.to_string(), v.to_string()))).collect();
+        if main || !attrs.is_empty() {
+            sections.push(attrs);
         }
-        for l in logical {
-            if let Some((k, v)) = l.split_once(": ") {
-                attrs.push((k.to_string(), v.to_string()));
+    };
+    let mut main = true;
+    for line in data.split(|b| *b == b'\n').flat_map(|l| l.strip_suffix(b"\r").unwrap_or(l).split(|b| *b == b'\r')) {
+        if line.is_empty() {
+            finish(&mut logical, main);
+            main = false;
+        } else if let Some(continued) = line.strip_prefix(b" ") {
+            if let Some(last) = logical.last_mut() {
+                last.extend_from_slice(continued);
             }
+        } else {
+            logical.push(line.to_vec());
         }
     }
-    attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("Manifest-Version") && !k.eq_ignore_ascii_case("Created-By"));
+    finish(&mut logical, main);
+    sections
+}
+
+/// The main section: the existing attributes (re-wrapped) under this app's version headers.
+fn main_section(existing: Option<&Attributes>) -> String {
     let mut out = header("Manifest-Version", "1.0");
     out.push_str(&header("Created-By", &format!("Keystore Studio {}", env!("CARGO_PKG_VERSION"))));
-    for (k, v) in attrs {
-        out.push_str(&header(&k, &v));
+    for (k, v) in existing.into_iter().flatten() {
+        if !k.eq_ignore_ascii_case("Manifest-Version") && !k.eq_ignore_ascii_case("Created-By") {
+            out.push_str(&header(k, v));
+        }
     }
     out.push_str("\r\n");
     out
+}
+
+/// `SHA-256-Digest`, `SHA1-Digest`, `SHA-256-Digest-ja` and the like: replaced by signing.
+fn is_digest_attribute(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.ends_with("-digest") || lower.contains("-digest-") || lower == "digest-algorithms"
+}
+
+/// The per-name sections of the new manifest. Everything an existing section says apart from its
+/// digests is kept (`Sealed`, package version attributes, OSGi and JavaFX headers), for files and
+/// for package or other sections alike; each file gets its new digest.
+fn entry_sections(existing: &[Attributes], digests: &[(String, String)]) -> Vec<(String, String)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut kept: std::collections::HashMap<String, Attributes> = Default::default();
+    for section in existing {
+        let Some((_, name)) = section.iter().find(|(k, _)| k.eq_ignore_ascii_case("Name")) else { continue };
+        let attrs = kept.entry(name.clone()).or_insert_with(|| {
+            order.push(name.clone());
+            Vec::new()
+        });
+        for (k, v) in section {
+            if !k.eq_ignore_ascii_case("Name") && !is_digest_attribute(k) {
+                attrs.retain(|(have, _)| !have.eq_ignore_ascii_case(k));
+                attrs.push((k.clone(), v.clone()));
+            }
+        }
+    }
+    let digest_of: std::collections::HashMap<&str, &str> = digests.iter().map(|(n, d)| (n.as_str(), d.as_str())).collect();
+    for (name, _) in digests {
+        if !kept.contains_key(name) {
+            order.push(name.clone());
+            kept.insert(name.clone(), Vec::new());
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|name| {
+            let attrs = kept.remove(&name)?;
+            let digest = digest_of.get(name.as_str());
+            if attrs.is_empty() && digest.is_none() {
+                return None;
+            }
+            let mut section = header("Name", &name);
+            for (k, v) in &attrs {
+                section.push_str(&header(k, v));
+            }
+            if let Some(digest) = digest {
+                section.push_str(&header("SHA-256-Digest", digest));
+            }
+            section.push_str("\r\n");
+            Some((name, section))
+        })
+        .collect()
 }
 
 fn block_base_name(alias: &str) -> String {
@@ -112,6 +175,7 @@ pub fn sign_jar_with_trust(input: &str, output: &str, signer: &KeystoreEntry, ts
 
     let mut existing_manifest = None;
     let mut digests: Vec<(String, String)> = Vec::new();
+    let mut removed_signatures = Vec::new();
     for i in 0..archive.len() {
         let mut f = archive.by_index(i).map_err(e)?;
         let name = f.name().map_err(e)?.to_string();
@@ -121,10 +185,11 @@ pub fn sign_jar_with_trust(input: &str, output: &str, signer: &KeystoreEntry, ts
         let mut data = Vec::new();
         f.read_to_end(&mut data).map_err(|err| format!("cannot read {name}: {err}"))?;
         if name.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
-            existing_manifest = Some(String::from_utf8_lossy(&data).to_string());
+            existing_manifest = Some(parse_manifest(&data));
             continue;
         }
         if is_signature_file(&name) {
+            removed_signatures.push(name);
             continue;
         }
         digests.push((name, B64.encode(sha256(&data))));
@@ -133,13 +198,12 @@ pub fn sign_jar_with_trust(input: &str, output: &str, signer: &KeystoreEntry, ts
         return Err("the archive contains no files to sign".into());
     }
 
-    let main = main_section(existing_manifest.as_deref());
+    let existing = existing_manifest.unwrap_or_default();
+    let main = main_section(existing.first());
     let mut manifest = main.clone();
-    let mut sections = Vec::new();
-    for (name, digest) in &digests {
-        let section = format!("{}{}\r\n", header("Name", name), header("SHA-256-Digest", digest));
-        manifest.push_str(&section);
-        sections.push((name.clone(), section));
+    let sections = entry_sections(existing.get(1..).unwrap_or_default(), &digests);
+    for (_, section) in &sections {
+        manifest.push_str(section);
     }
 
     let (cms_hash, sig_alg) = crate::cms::cms_algorithms(&key)?;
@@ -203,6 +267,7 @@ pub fn sign_jar_with_trust(input: &str, output: &str, signer: &KeystoreEntry, ts
         signature_algorithm: sig_alg.name(),
         digest_algorithm: format!("SHA-256 (manifest), {} (signature)", cms_hash.name()),
         entries_signed: digests.len(),
+        removed_signatures,
         manifest_preview: manifest.chars().take(4000).collect(),
         signature_file_name: sf_name,
         signed_at: fmt_ts(now_ts()),
@@ -228,6 +293,16 @@ mod tests {
             assert!(line.len() <= 72, "{}", line.len());
         }
         assert_eq!(h.replace("\r\n ", "").trim_end(), format!("Name: {long}"));
+    }
+
+    #[test]
+    fn existing_sections_keep_their_attributes_and_get_new_digests() {
+        let old = b"Manifest-Version: 1.0\r\nMain-Class: a.B\r\n\r\nName: a/\r\nSealed: true\r\n\r\nName: a/B.cla\r\n ss\r\nSHA1-Digest: old\r\nContent-Type: x\r\n\r\nName: gone.txt\r\nSHA-256-Digest: old\r\n\r\n";
+        let parsed = parse_manifest(old);
+        let sections = entry_sections(&parsed[1..], &[("a/B.class".into(), "new".into()), ("c.txt".into(), "c".into())]);
+        let text: String = sections.iter().map(|s| s.1.as_str()).collect();
+        assert_eq!(text, "Name: a/\r\nSealed: true\r\n\r\nName: a/B.class\r\nContent-Type: x\r\nSHA-256-Digest: new\r\n\r\nName: c.txt\r\nSHA-256-Digest: c\r\n\r\n");
+        assert!(main_section(parsed.first()).contains("Main-Class: a.B\r\n"));
     }
 
     #[test]

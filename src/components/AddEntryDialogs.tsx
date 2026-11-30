@@ -1,12 +1,16 @@
 import React, { useLayoutEffect, useMemo, useState } from "react";
+import { RsaSignatureSelect } from "./SignerSelect";
 import { FolderOpen, KeyRound, Lock, ShieldCheck, Import, FileKey2, FolderArchive } from "lucide-react";
-import type { GenerateKeyPairInput, KeystoreEntry, KeystoreFile, OpenKeystore, Pkcs12Profile } from "../types/crypto";
+import type { GenerateKeyPairInput, IssuanceTemplate, KeystoreEntry, KeystoreFile, OpenKeystore, Pkcs12Profile } from "../types/crypto";
 import { Pkcs12ProfileSelect } from "./KeystoreDialogs";
 import { api, errorMessage } from "../lib/api";
 import { FILTERS, baseName, pickFile, pickSavePath, safeFileStem } from "../lib/files";
-import { EXTENDED_KEY_USAGES, KEY_USAGES, aliasTaken, canHoldSecretKeys, cnOf, isCaEntry, profileUsages, pkcs12BuildReady, splitList, ENTRY_TYPE_LABEL, type CertProfileName } from "../lib/keystore";
+import { EXTENDED_KEY_USAGES, KEY_USAGES, aliasTaken, canHoldSecretKeys, cnOf, isCaEntry, profileUsages, pkcs12BuildReady, splitList, ENTRY_TYPE_LABEL, type CertProfileName, PASSWORD_ALGORITHM, asciiToHex, isStorablePassword } from "../lib/keystore";
 import { useStore } from "../state/store";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { emptyIssueForm, fromExtensions, lines, toExtensions } from "../lib/issuance";
+import { TemplateBar } from "./Templates";
+import { IssueExtensionsFields } from "./IssueExtensions";
 import { Alert, Badge, Button, Checkbox, Modal, PasswordInput, Select, Spinner, TextArea, TextInput, useToast } from "./ui";
 
 type Profile = CertProfileName | "custom";
@@ -33,13 +37,15 @@ export const FileOrText: React.FC<{
   setText: (t: string) => void;
   placeholder: string;
   testId?: string;
-}> = ({ label, filters, path, setPath, text, setText, placeholder, testId }) => (
+  fileDisabled?: boolean;
+}> = ({ label, filters, path, setPath, text, setText, placeholder, testId, fileDisabled }) => (
   <div>
     <div className="flex items-center justify-between mb-1.5">
       <span className="label !mb-0">{label}</span>
       <Button
         size="sm"
         icon={FolderOpen}
+        disabled={fileDisabled}
         onClick={async () => {
           const p = await pickFile(`Select ${label.toLowerCase()}`, filters).catch(() => null);
           if (p) {
@@ -98,6 +104,7 @@ export const GenerateKeyPairDialog: React.FC<{ keystore: OpenKeystore; open: boo
   const [ku, setKu] = useState<string[]>(() => profileUsages("server", "ECDSA").ku);
   const [eku, setEku] = useState<string[]>(() => profileUsages("server", "ECDSA").eku);
   const [labels, setLabels] = useState("");
+  const [issueForm, setIssueForm] = useState(emptyIssueForm);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -117,6 +124,7 @@ export const GenerateKeyPairDialog: React.FC<{ keystore: OpenKeystore; open: boo
     setAlias("");
     setCn("");
     setSans("");
+    setIssueForm(emptyIssueForm());
     setError(null);
     setBusy(false);
     applyProfile(presetCa ? "ca" : "server");
@@ -124,8 +132,51 @@ export const GenerateKeyPairDialog: React.FC<{ keystore: OpenKeystore; open: boo
   }, [open, presetCa]);
 
   if (!open) return null;
+
+  /** The form as a template: everything but the alias and the certificate's own names. */
+  const captureTemplate = () => ({
+    key: keySpec,
+    validity_days: Math.min(36500, Math.max(1, Math.round(Number(days)) || 365)),
+    is_ca: isCa,
+    path_len: isCa && pathLen.trim() !== "" ? Number(pathLen) : null,
+    key_usage: ku,
+    extended_key_usage: eku,
+    organization: o,
+    organizational_unit: ou,
+    locality: l,
+    state: st,
+    country: c,
+    crl_distribution_points: splitList(crlUrl),
+    ocsp_urls: splitList(ocspUrl),
+    ca_issuer_urls: splitList(caIssuerUrl),
+    extra: toExtensions(issueForm, isCa),
+  });
+  const applyTemplate = (t: IssuanceTemplate) => {
+    if (t.key) setKeySpec(t.key);
+    setDays(t.validity_days);
+    setNotBefore("");
+    setNotAfter("");
+    setProfile("custom");
+    setIsCa(t.is_ca);
+    setPathLen(t.path_len == null ? "" : String(t.path_len));
+    setKu(t.key_usage);
+    setEku(t.extended_key_usage);
+    setO(t.organization);
+    setOu(t.organizational_unit);
+    setL(t.locality);
+    setSt(t.state);
+    setC(t.country);
+    setCrlUrl(t.crl_distribution_points.join(", "));
+    setOcspUrl(t.ocsp_urls.join(", "));
+    setCaIssuerUrl(t.ca_issuer_urls.join(", "));
+    // The names typed for this certificate stay.
+    setIssueForm((f) => fromExtensions(t.extra, lines(f.otherNames)));
+  };
   const aliasError = alias.trim() && aliasTaken(keystore, alias) ? "An entry with this alias already exists" : undefined;
   const [algorithm, param] = keySpec.split(":");
+  // The signature choice belongs to whichever key signs: the CA's, or the new key itself.
+  const signingKey = signers.find((s) => s.entry.id === signer)?.entry.algorithm ?? algorithm;
+  const signsWithRsa = signingKey === "RSA";
 
   const submit = async (e?: React.FormEvent, caUnlocked = false) => {
     e?.preventDefault();
@@ -143,9 +194,9 @@ export const GenerateKeyPairDialog: React.FC<{ keystore: OpenKeystore; open: boo
       const input: GenerateKeyPairInput = {
         alias: alias.trim(),
         algorithm: algorithm as GenerateKeyPairInput["algorithm"],
-        key_size: algorithm === "RSA" ? Number(param) : 0,
+        key_size: algorithm === "RSA" || algorithm === "DSA" ? Number(param) : 0,
         curve: algorithm === "ECDSA" ? param : null,
-        signature_hash: algorithm === "RSA" ? hash : null,
+        signature_hash: signsWithRsa ? hash : null,
         subject_dn: useFullDn ? fullDn : "",
         common_name: cn,
         organizational_unit: ou,
@@ -157,7 +208,8 @@ export const GenerateKeyPairDialog: React.FC<{ keystore: OpenKeystore; open: boo
         validity_days: Number(days),
         is_ca: isCa,
         path_len: isCa && pathLen.trim() !== "" ? Number(pathLen) : null,
-        sans: splitList(sans),
+        sans: [...splitList(sans), ...lines(issueForm.otherNames)],
+        extra: toExtensions(issueForm, isCa),
         key_usage: ku,
         extended_key_usage: eku,
         labels: splitList(labels),
@@ -208,6 +260,9 @@ export const GenerateKeyPairDialog: React.FC<{ keystore: OpenKeystore; open: boo
       }
     >
       <form id="gen-kp-form" onSubmit={submit} className="grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-4">
+        <div className="lg:col-span-2">
+          <TemplateBar capture={captureTemplate} apply={applyTemplate} />
+        </div>
         <div className="space-y-4">
           <TextInput label="Alias" value={alias} onChange={(e) => setAlias(e.target.value)} error={aliasError} placeholder="e.g. api-server" autoFocus data-testid="kp-alias" />
           <div className="grid grid-cols-2 gap-3">
@@ -227,24 +282,25 @@ export const GenerateKeyPairDialog: React.FC<{ keystore: OpenKeystore; open: boo
                 <option value="ECDSA:P-384">ECDSA P-384</option>
                 <option value="ECDSA:P-521">ECDSA P-521</option>
                 <option value="Ed25519:0">Ed25519</option>
+                <option value="ECDSA:secp256k1">ECDSA secp256k1</option>
               </optgroup>
               <optgroup label="RSA">
                 <option value="RSA:2048">RSA 2048</option>
                 <option value="RSA:3072">RSA 3072</option>
                 <option value="RSA:4096">RSA 4096</option>
               </optgroup>
+              <optgroup label="Other">
+                <option value="DSA:2048">DSA 2048 (legacy)</option>
+                <option value="DSA:3072">DSA 3072 (legacy)</option>
+                <option value="X25519:0">X25519 (key agreement, needs a CA)</option>
+              </optgroup>
             </Select>
-            {algorithm === "RSA" ? (
-              <Select label="Signature hash" value={hash} onChange={(e) => setHash(e.target.value)}>
-                <option value="SHA256">SHA-256</option>
-                <option value="SHA384">SHA-384</option>
-                <option value="SHA512">SHA-512</option>
-              </Select>
-            ) : (
-              <TextInput label="Validity (days)" type="number" min={1} max={36500} value={days} onChange={(e) => setDays(Number(e.target.value))} />
-            )}
+            <TextInput label="Validity (days)" type="number" min={1} max={36500} value={days} onChange={(e) => setDays(Number(e.target.value))} />
           </div>
-          {algorithm === "RSA" && <TextInput label="Validity (days)" type="number" min={1} max={36500} value={days} onChange={(e) => setDays(Number(e.target.value))} />}
+          {signsWithRsa && <RsaSignatureSelect value={hash} onChange={setHash} testId="kp-signature" />}
+          {algorithm === "X25519" && !signers.some((x) => x.entry.id === signer) && (
+            <Alert tone="warning">An X25519 key cannot sign, so its certificate cannot be self-signed. Choose a CA under Signed by.</Alert>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <TextInput label="Not before" type="date" value={notBefore} onChange={(e) => setNotBefore(e.target.value)} hint="Optional. Otherwise the certificate starts now." />
             <TextInput label="Not after" type="date" value={notAfter} onChange={(e) => setNotAfter(e.target.value)} hint="Optional. Overrides the day count." />
@@ -283,6 +339,7 @@ export const GenerateKeyPairDialog: React.FC<{ keystore: OpenKeystore; open: boo
             <option value="custom">Custom</option>
           </Select>
           <TextInput label="Subject alternative names" value={sans} onChange={(e) => setSans(e.target.value)} placeholder="api.example.com, *.example.com, 10.0.0.5" hint="Hostnames, IPs, e-mails or URIs, comma-separated." data-testid="kp-sans" />
+          <IssueExtensionsFields value={issueForm} onChange={setIssueForm} isCa={isCa} />
           <TextInput label="Labels" value={labels} onChange={(e) => setLabels(e.target.value)} placeholder="production, team-a" data-testid="kp-labels" />
         </div>
         <div className="space-y-4">
@@ -352,28 +409,36 @@ export const GenerateSecretKeyDialog: React.FC<{ keystore: OpenKeystore; open: b
   const [alg, setAlg] = useState("AES");
   const [bits, setBits] = useState(256);
   const [hexKey, setHexKey] = useState("");
+  const [stored, setStored] = useState("");
+  const [storedAgain, setStoredAgain] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useLayoutEffect(() => {
     if (open) {
       setAlias("");
       setHexKey("");
+      setStored("");
+      setStoredAgain("");
       setError(null);
     }
   }, [open]);
   if (!open) return null;
   const sizes: Record<string, number[]> = { AES: [128, 192, 256], HmacSHA256: [256, 512], HmacSHA384: [384, 512], HmacSHA512: [512, 1024], DESede: [192] };
+  const isPassword = alg === PASSWORD_ALGORITHM;
   const supported = canHoldSecretKeys(keystore.format);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     if (!alias.trim()) return setError("Enter an alias.");
     if (aliasTaken(keystore, alias)) return setError("An entry with this alias already exists.");
+    if (isPassword && !isStorablePassword(stored)) return setError("Enter a password of printable ASCII characters, which is what keytool accepts.");
+    if (isPassword && stored !== storedAgain) return setError("The two passwords do not match.");
     setBusy(true);
     try {
-      const entry = await api.generateSecretKey({ alias: alias.trim(), algorithm: alg, key_size: bits, custom_hex: hexKey.trim() || null, labels: [] });
+      const material = isPassword ? asciiToHex(stored) : hexKey.trim() || null;
+      const entry = await api.generateSecretKey({ alias: alias.trim(), algorithm: alg, key_size: isPassword ? 0 : bits, custom_hex: material, labels: [] });
       addEntries(keystore.id, [entry]);
-      toast.success(`Generated ${entry.algorithm} ${entry.key_size}-bit secret key '${entry.alias}'.`);
+      toast.success(isPassword ? `Stored a password as '${entry.alias}'.` : `Generated ${entry.algorithm} ${entry.key_size}-bit secret key '${entry.alias}'.`);
       onClose();
     } catch (err) {
       setError(errorMessage(err));
@@ -394,7 +459,7 @@ export const GenerateSecretKeyDialog: React.FC<{ keystore: OpenKeystore; open: b
         <>
           <Button onClick={onClose}>Cancel</Button>
           <Button variant="primary" type="submit" form="gen-sk-form" disabled={busy || !supported} data-testid="secret-key-submit">
-            {busy && <Spinner />} Generate
+            {busy && <Spinner />} {isPassword ? "Store" : "Generate"}
           </Button>
         </>
       }
@@ -406,30 +471,43 @@ export const GenerateSecretKeyDialog: React.FC<{ keystore: OpenKeystore; open: b
       ) : (
         <form id="gen-sk-form" onSubmit={submit} className="space-y-4">
           <TextInput label="Alias" value={alias} onChange={(e) => setAlias(e.target.value)} autoFocus data-testid="sk-alias" />
-          <div className="grid grid-cols-2 gap-3">
+          {/* A password has no size, and its option's name needs the whole width. */}
+          <div className={isPassword ? undefined : "grid grid-cols-2 gap-3"}>
             <Select
               label="Algorithm"
               value={alg}
               onChange={(e) => {
                 setAlg(e.target.value);
-                setBits(sizes[e.target.value][sizes[e.target.value].length - 1]);
+                const choices = sizes[e.target.value];
+                if (choices) setBits(choices[choices.length - 1]);
               }}
+              data-testid="sk-algorithm"
             >
               <option value="AES">AES</option>
               <option value="HmacSHA256">HMAC-SHA256</option>
               <option value="HmacSHA384">HMAC-SHA384</option>
               <option value="HmacSHA512">HMAC-SHA512</option>
               <option value="DESede">Triple DES (legacy)</option>
+              <option value={PASSWORD_ALGORITHM}>Password (keytool -importpass)</option>
             </Select>
-            <Select label="Size" value={bits} onChange={(e) => setBits(Number(e.target.value))} disabled={!!hexKey.trim()}>
-              {sizes[alg].map((s) => (
-                <option key={s} value={s}>
-                  {s} bits
-                </option>
-              ))}
-            </Select>
+            {!isPassword && (
+              <Select label="Size" value={bits} onChange={(e) => setBits(Number(e.target.value))} disabled={!!hexKey.trim()}>
+                {sizes[alg].map((s) => (
+                  <option key={s} value={s}>
+                    {s} bits
+                  </option>
+                ))}
+              </Select>
+            )}
           </div>
-          <TextInput label="Key material (optional)" value={hexKey} onChange={(e) => setHexKey(e.target.value)} placeholder="Hex; leave empty to generate randomly" className="font-mono !text-[12px]" hint="Import an existing key by pasting its hex value." />
+          {isPassword ? (
+            <>
+              <PasswordInput label="Password to store" value={stored} onChange={setStored} data-testid="sk-password" hint="Saved as a secret key entry that Java reads back as a password. Needs PKCS#12 or JCEKS." />
+              <PasswordInput label="Confirm" value={storedAgain} onChange={setStoredAgain} data-testid="sk-password-confirm" />
+            </>
+          ) : (
+            <TextInput label="Key material (optional)" value={hexKey} onChange={(e) => setHexKey(e.target.value)} placeholder="Hex; leave empty to generate randomly" className="font-mono !text-[12px]" hint="Import an existing key by pasting its hex value." />
+          )}
           {alg === "DESede" && <Alert tone="warning">Triple DES is deprecated; use AES for new keys.</Alert>}
           {error && <Alert tone="danger">{error}</Alert>}
         </form>

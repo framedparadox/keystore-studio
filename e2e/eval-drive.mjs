@@ -1,6 +1,7 @@
 // Drives the real Keystore Studio window on macOS, where tauri-driver has no WKWebView backend.
 //
-// The app must be started with KEYSTORE_STUDIO_E2E=1. It then listens on 127.0.0.1 and writes the
+// The app must be built with the `e2e` cargo feature (`pnpm test:e2e:mac` does that; the bridge
+// is not in ordinary builds) and started with KEYSTORE_STUDIO_E2E=1. It then listens on 127.0.0.1 and writes the
 // port to $KEYSTORE_STUDIO_DATA_DIR/e2e.port. This script sends the same user journey as
 // app.e2e.mjs and checks the files with keytool and openssl.
 //
@@ -373,7 +374,7 @@ async function run() {
     await clickButton("Close");
     await openRowMenu("api");
     await click("menu-export");
-    await selectValue("export-format", "chain_pem");
+    await click("export-format-chain_pem");
     await queue("save", chain);
     await click("export-run");
     await toast();

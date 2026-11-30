@@ -16,7 +16,7 @@ wrong file.
 | | `tests/robustness.rs` | `fuzz/` (here) |
 |---|---|---|
 | Toolchain | stable | nightly (libFuzzer needs sanitizer support) |
-| Runs in CI | every push | 60s smoke per target |
+| Runs in CI | yes (Linux) | no, run by hand |
 | Input | fixed corpus + mutations of real files | coverage-guided exploration |
 | Good at | keeping known bugs fixed | finding new ones |
 
@@ -35,7 +35,7 @@ cd src-tauri
 cargo +nightly fuzz run examine
 
 # A time-boxed run of each target.
-for t in examine keystore x509 cms keys; do
+for t in examine keystore x509 cms keys asn1 jarverify; do
   cargo +nightly fuzz run "$t" -- -max_total_time=300 -rss_limit_mb=4096
 done
 

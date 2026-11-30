@@ -153,6 +153,12 @@ pub const EXT_AUTHORITY_INFO_ACCESS: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 1, 1];
 pub const AD_OCSP: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 48, 1];
 pub const AD_CA_ISSUERS: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 48, 2];
 pub const EXT_CRL_REASON: &[u64] = &[2, 5, 29, 21];
+/// RFC 6962 signed certificate timestamps and precertificate poison: bound to one certificate.
+pub const EXT_SCT_LIST: &[u64] = &[1, 3, 6, 1, 4, 1, 11129, 2, 4, 2];
+pub const EXT_CT_POISON: &[u64] = &[1, 3, 6, 1, 4, 1, 11129, 2, 4, 3];
+pub const CHALLENGE_PASSWORD: &[u64] = &[1, 2, 840, 113549, 1, 9, 7];
+pub const EXT_NAME_CONSTRAINTS: &[u64] = &[2, 5, 29, 30];
+pub const EXT_CERTIFICATE_POLICIES: &[u64] = &[2, 5, 29, 32];
 pub const EXT_AUTHORITY_KEY_ID: &[u64] = &[2, 5, 29, 35];
 pub const EXT_EXTENDED_KEY_USAGE: &[u64] = &[2, 5, 29, 37];
 pub const ANY_EXTENDED_KEY_USAGE: &[u64] = &[2, 5, 29, 37, 0];
@@ -294,16 +300,7 @@ pub fn eku_from_id(id: &str) -> Option<&'static [u64]> {
 
 /// Post-quantum algorithm identifiers (NIST FIPS 203/204/205) recognised when importing keys.
 pub fn post_quantum_name(arcs: &[u64]) -> Option<&'static str> {
-    match arcs {
-        [2, 16, 840, 1, 101, 3, 4, 3, 17] => Some("ML-DSA-44"),
-        [2, 16, 840, 1, 101, 3, 4, 3, 18] => Some("ML-DSA-65"),
-        [2, 16, 840, 1, 101, 3, 4, 3, 19] => Some("ML-DSA-87"),
-        [2, 16, 840, 1, 101, 3, 4, 3, n] if (20..=31).contains(n) => Some("SLH-DSA"),
-        [2, 16, 840, 1, 101, 3, 4, 4, 1] => Some("ML-KEM-512"),
-        [2, 16, 840, 1, 101, 3, 4, 4, 2] => Some("ML-KEM-768"),
-        [2, 16, 840, 1, 101, 3, 4, 4, 3] => Some("ML-KEM-1024"),
-        _ => None,
-    }
+    crate::pqc::by_oid(arcs).map(|p| p.name)
 }
 
 pub fn signature_algorithm_name(arcs: &[u64]) -> String {

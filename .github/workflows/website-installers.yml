@@ -46,7 +46,7 @@ jobs:
             if [ "$(stat -c %s "$path")" -lt 1048576 ]; then
               echo "::error::$name is smaller than 1 MiB; is Git LFS content missing?"; exit 1
             fi
-            version="$(sed -nE 's/.*_([0-9]+\.[0-9]+\.[0-9]+)_.*/\1/p' <<<"$name")"
+            version="$(sed -nE 's/.*[_-]([0-9]+\.[0-9]+\.[0-9]+)[_-].*/\1/p' <<<"$name")"
             [ -n "$version" ] || { echo "::error::no version in '$name'"; exit 1; }
             echo "$name -> v$version  sha256 $(sha256sum "$path" | cut -d' ' -f1)"
             npx --yes wrangler@4 r2 object put "$BUCKET/v$version/$name" --remote \

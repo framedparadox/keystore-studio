@@ -19,7 +19,7 @@ Open it through a server rather than as `file://` so the relative links, `site.w
 
 | Path | What it is |
 | --- | --- |
-| `index.html` | Landing page. Its `<head>` holds the Open Graph/Twitter tags and the JSON-LD `SoftwareApplication` block. |
+| `index.html` | Landing page, including the `#new` section: the screenshot gallery of the next, unreleased version. Its `<head>` holds the Open Graph/Twitter tags and the JSON-LD `SoftwareApplication` block. |
 | `downloads/index.html` | Downloads: OS-aware build card, platform cards (`#windows`, `#macos`, `#linux`), build from source (`#source`), requirements, data folders, release notes. Windows and macOS installers link to GitHub Releases. |
 | `downloads/Keystore Studio_1.0.0_x64-setup.exe` | The Windows installer, tracked with Git LFS. Published to R2, not with the site (see Hosting). |
 | `privacy/index.html` | Privacy page (app and website). |
@@ -36,7 +36,7 @@ Open it through a server rather than as `file://` so the relative links, `site.w
 | `assets/img/apps/` | Icons of the developer's other apps, self-hosted so the pages make no third-party requests. |
 | `assets/css/pages.css`, `assets/js/pages.js` | Downloads, privacy and 404 pages. |
 | `assets/js/site.js` | Theme, nav, reveal on scroll, copy buttons, `:root[data-os]` detection. |
-| `assets/img/` | App icon, favicon, social card (`og.png`), app screenshots (`shots/`). |
+| `assets/img/` | App icon, favicon, social card (`og.png`), app screenshots (`shots/`): copies of the files in `docs/screenshots/` that the pages use, and no others. |
 | `robots.txt`, `sitemap.xml`, `site.webmanifest` | Crawling and install metadata. |
 | `assets/js/theme-init.js` | Applies the saved theme before first paint; load it in `<head>` on every page. |
 | `wrangler.jsonc`, `.assetsignore`, `_headers`, `_redirects` | Cloudflare hosting config (see Hosting). |
@@ -48,8 +48,10 @@ The download buttons link to the GitHub release assets
 Windows x64 and Apple silicon macOS. Linux is "build from source". The R2 route below
 (`downloads.keystore-studio.app`) is set up but the pages don't link to it.
 
-1. Build it with `pnpm tauri build --bundles nsis`. Do not publish a Microsoft Store (`-Store`)
-   build: it embeds the WebView2 offline installer and is about 290 MB instead of a few MB.
+1. Build it with `pnpm tauri build --bundles nsis`. The published 1.0.0 setup is about 302 MB and
+   the pages say it includes WebView2. A build with this repository's `tauri.conf.json`
+   (`downloadBootstrapper`) is a few MB and downloads WebView2 instead: if you publish one, change the
+   size and the WebView2 wording on every page.
 2. Put it in `downloads/` (Git LFS tracks it through `.gitattributes`; add a rule if the file name
    pattern changes). Pushing it to the `website` branch runs
    `.github/workflows/website-installers.yml`, which uploads it to R2 under `v<version>/`, the
@@ -59,9 +61,16 @@ Windows x64 and Apple silicon macOS. Linux is "build from source". The R2 route 
    stat -f %z "downloads/Keystore Studio_<version>_x64-setup.exe"      # macOS (Linux: stat -c %s)
    shasum -a 256 "downloads/Keystore Studio_<version>_x64-setup.exe"
    ```
-4. Add the download link, size, checksum and unsigned-installer (SmartScreen) notes back to
-   `downloads/index.html`, and update the platform status in `index.html`, the platform scene in
-   `assets/js/iso.js`, the changelog and the root `README.md`.
+4. Update the download links, file sizes and signing notes in `downloads/index.html`, the platform
+   status in `index.html`, the platform scene in `assets/js/iso.js`, the changelog and the root
+   `README.md`.
+
+## Releasing the next version
+
+Features that are not in the download are marked with `<span class="ver">1.0.1</span>`, and the
+`#new` section, the changelog entry and its feed entry say "not yet released". On release: publish
+the source first, then remove those marks, give the changelog and feed entries their date, move
+"Latest", and update versions and links.
 
 ## Hosting
 

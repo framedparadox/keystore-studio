@@ -29,7 +29,7 @@ const MAX_RSA_BITS: usize = 16384;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SigAlg {
     Rsa(HashAlg),
-    /// RSASSA-PSS with MGF1 over the same hash. Verified, never produced.
+    /// RSASSA-PSS with MGF1 over the same hash. Produced only for JWTs and file signatures.
     RsaPss {
         hash: HashAlg,
         salt_len: usize,
@@ -38,6 +38,8 @@ pub enum SigAlg {
     Ed25519,
     /// Verified so that old chains can be checked. FIPS 186-5 retired DSA for signing.
     Dsa(HashAlg),
+    /// ML-DSA or SLH-DSA, verified only (see [`crate::pqc`]).
+    PostQuantum(&'static crate::pqc::Parameters),
 }
 
 impl SigAlg {
@@ -60,6 +62,7 @@ impl SigAlg {
             SigAlg::Dsa(HashAlg::Sha256) => oids::DSA_SHA256,
             SigAlg::Dsa(HashAlg::Sha384) => oids::DSA_SHA384,
             SigAlg::Dsa(HashAlg::Sha512) => oids::DSA_SHA512,
+            SigAlg::PostQuantum(p) => p.arcs,
         }
     }
 
@@ -83,7 +86,7 @@ impl SigAlg {
             a if a == oids::DSA_SHA256 => SigAlg::Dsa(HashAlg::Sha256),
             a if a == oids::DSA_SHA384 => SigAlg::Dsa(HashAlg::Sha384),
             a if a == oids::DSA_SHA512 => SigAlg::Dsa(HashAlg::Sha512),
-            _ => return None,
+            a => return crate::pqc::by_oid(a).filter(|p| p.signature_len > 0).map(SigAlg::PostQuantum),
         })
     }
 
@@ -100,7 +103,8 @@ impl SigAlg {
     pub fn hash(self) -> HashAlg {
         match self {
             SigAlg::Rsa(h) | SigAlg::Ecdsa(h) | SigAlg::Dsa(h) | SigAlg::RsaPss { hash: h, .. } => h,
-            SigAlg::Ed25519 => HashAlg::Sha512,
+            // These sign the message itself; the digest is what CMS pairs them with.
+            SigAlg::Ed25519 | SigAlg::PostQuantum(_) => HashAlg::Sha512,
         }
     }
 
@@ -136,7 +140,7 @@ impl SigAlg {
                         w.next().write_tagged(Tag::context(2), |w| w.write_u64(salt_len as u64));
                     });
                 }
-                SigAlg::Ecdsa(_) | SigAlg::Ed25519 | SigAlg::Dsa(_) => {}
+                SigAlg::Ecdsa(_) | SigAlg::Ed25519 | SigAlg::Dsa(_) | SigAlg::PostQuantum(_) => {}
             }
         });
     }
@@ -189,8 +193,10 @@ pub enum PrivateKey {
     P256(p256::SecretKey),
     P384(p384::SecretKey),
     P521(p521::SecretKey),
+    K256(k256::SecretKey),
     Ed25519(Box<ed25519_dalek::SigningKey>),
-    /// A key we can store but not use (DSA, Ed448, X25519, post-quantum, RSA-PSS, other curves…).
+    /// A key held as its PKCS#8 bytes: DSA (which can sign, see [`PrivateKey::is_usable`]) and the
+    /// ones we only store (Ed448, X25519, post-quantum, RSA-PSS, other curves…).
     Opaque {
         algorithm: String,
         pkcs8: Vec<u8>,
@@ -219,7 +225,7 @@ struct Pkcs8 {
 }
 
 /// The content of one DER element whose length is in short or long definite form.
-fn der_content(tlv: &[u8]) -> Option<&[u8]> {
+pub(crate) fn der_content(tlv: &[u8]) -> Option<&[u8]> {
     let first = *tlv.get(1)?;
     let (len, header) = if first < 0x80 {
         (first as usize, 2)
@@ -361,6 +367,23 @@ fn named_curve_of_explicit(params: &[u8]) -> Option<&'static [u64]> {
     }
 }
 
+/// A stand-alone `EC PRIVATE KEY`: the `ECPrivateKey` with the curve named in its `[0]`
+/// parameters. The curve crates leave it out, and without it no other tool can read the key.
+fn sec1_pem(der: &[u8], curve: &[u64]) -> Res<String> {
+    let key = Sec1::parse(der)?;
+    let with_curve = zeroize::Zeroizing::new(yasna::construct_der(|w| {
+        w.write_sequence(|w| {
+            w.next().write_u8(1);
+            w.next().write_bytes(&key.scalar);
+            w.next().write_tagged(Tag::context(0), |w| w.write_oid(&oids::oid(curve)));
+            if let Some(public) = &key.public {
+                w.next().write_tagged(Tag::context(1), |w| w.write_bitvec_bytes(public, public.len() * 8));
+            }
+        })
+    }));
+    Ok(to_pem("EC PRIVATE KEY", &with_curve))
+}
+
 /// OpenSSL's `EVP_BytesToKey` with MD5 and one round: how a `Proc-Type: 4,ENCRYPTED` PEM turns
 /// its password into a key.
 fn evp_bytes_to_key(password: &[u8], salt: &[u8], len: usize) -> Vec<u8> {
@@ -423,10 +446,13 @@ impl PrivateKey {
                 Some("P-256") => Ok(PrivateKey::P256(p256::SecretKey::random(&mut rng))),
                 Some("P-384") => Ok(PrivateKey::P384(p384::SecretKey::random(&mut rng))),
                 Some("P-521") => Ok(PrivateKey::P521(p521::SecretKey::random(&mut rng))),
+                Some("secp256k1") => Ok(PrivateKey::K256(k256::SecretKey::random(&mut rng))),
                 _ => Err(format!("unsupported elliptic curve '{}'", curve.unwrap_or(""))),
             },
+            "DSA" => generate_dsa(key_size),
+            "X25519" => generate_x25519(),
             "ED25519" | "EDDSA" => Ok(PrivateKey::Ed25519(Box::new(ed25519_dalek::SigningKey::generate(&mut rng)))),
-            other => Err(format!("unsupported key algorithm '{other}' (use RSA, ECDSA or Ed25519)")),
+            other => Err(format!("unsupported key algorithm '{other}' (use RSA, ECDSA, Ed25519, DSA or X25519)")),
         }
     }
 
@@ -483,6 +509,7 @@ impl PrivateKey {
             Some(c) if c == oids::SECP256R1 => nist!(p256, P256, 32),
             Some(c) if c == oids::SECP384R1 => nist!(p384, P384, 48),
             Some(c) if c == oids::SECP521R1 => nist!(p521, P521, 66),
+            Some(c) if c == oids::SECP256K1 => nist!(k256, K256, 32),
             _ => {
                 let params = params.ok_or("invalid EC private key: the curve is not named")?;
                 let alg_der = algorithm_id_der(oids::EC_PUBLIC_KEY, Some(&params));
@@ -509,6 +536,12 @@ impl PrivateKey {
     /// traditional OpenSSL way, an OpenSSH private key, or a private JWK.
     pub fn from_bytes(data: &[u8], password: Option<&str>) -> Res<PrivateKey> {
         let password = password.filter(|p| !p.is_empty());
+        if crate::pvk::looks_like_pvk(data) {
+            return crate::pvk::decode(data, password);
+        }
+        if crate::ppk::looks_like_ppk(data) {
+            return crate::ppk::decode(data, password).map(|k| k.key);
+        }
         if let Ok(text) = std::str::from_utf8(data) {
             if text.contains("-----BEGIN") {
                 return Self::from_pem(text, password);
@@ -604,7 +637,8 @@ impl PrivateKey {
                     "P-256" => PrivateKey::P256(p256::SecretKey::from_slice(&d).map_err(bad)?),
                     "P-384" => PrivateKey::P384(p384::SecretKey::from_slice(&d).map_err(bad)?),
                     "P-521" => PrivateKey::P521(p521::SecretKey::from_slice(&d).map_err(bad)?),
-                    other => return Err(format!("unsupported JWK curve '{other}' (P-256, P-384 and P-521 are supported)")),
+                    "secp256k1" => PrivateKey::K256(k256::SecretKey::from_slice(&d).map_err(bad)?),
+                    other => return Err(format!("unsupported JWK curve '{other}' (P-256, P-384, P-521 and secp256k1 are supported)")),
                 };
                 // x and y are redundant with d; when they are there, they have to agree with it.
                 if jwk.get("x").is_some() && jwk.get("y").is_some() {
@@ -632,6 +666,7 @@ impl PrivateKey {
             PrivateKey::P256(k) => k.to_pkcs8_der().map_err(e)?.as_bytes().to_vec(),
             PrivateKey::P384(k) => k.to_pkcs8_der().map_err(e)?.as_bytes().to_vec(),
             PrivateKey::P521(k) => k.to_pkcs8_der().map_err(e)?.as_bytes().to_vec(),
+            PrivateKey::K256(k) => k.to_pkcs8_der().map_err(e)?.as_bytes().to_vec(),
             // RFC 8410 v1 encoding (no embedded public key): the form OpenSSL writes and the only
             // one OpenSSL 3.0 reads. ed25519-dalek would emit v2 (OneAsymmetricKey).
             PrivateKey::Ed25519(k) => yasna::construct_der(|w| {
@@ -656,15 +691,17 @@ impl PrivateKey {
                 use rsa::pkcs1::EncodeRsaPrivateKey;
                 Ok(to_pem("RSA PRIVATE KEY", k.to_pkcs1_der().map_err(e)?.as_bytes()))
             }
-            PrivateKey::P256(k) => Ok(to_pem("EC PRIVATE KEY", &k.to_sec1_der().map_err(e)?)),
-            PrivateKey::P384(k) => Ok(to_pem("EC PRIVATE KEY", &k.to_sec1_der().map_err(e)?)),
-            PrivateKey::P521(k) => Ok(to_pem("EC PRIVATE KEY", &k.to_sec1_der().map_err(e)?)),
+            PrivateKey::P256(k) => sec1_pem(&k.to_sec1_der().map_err(e)?, oids::SECP256R1),
+            PrivateKey::P384(k) => sec1_pem(&k.to_sec1_der().map_err(e)?, oids::SECP384R1),
+            PrivateKey::P521(k) => sec1_pem(&k.to_sec1_der().map_err(e)?, oids::SECP521R1),
+            PrivateKey::K256(k) => sec1_pem(&k.to_sec1_der().map_err(e)?, oids::SECP256K1),
             _ => Err("this algorithm has no PKCS#1 or SEC1 form; export PKCS#8 instead".into()),
         }
     }
 
+    /// Whether this app can sign with the key.
     pub fn is_usable(&self) -> bool {
-        !matches!(self, PrivateKey::Opaque { .. })
+        !matches!(self, PrivateKey::Opaque { .. }) || dsa_signing_key(self).is_some()
     }
 
     /// DER `SubjectPublicKeyInfo` of the matching public key.
@@ -674,6 +711,7 @@ impl PrivateKey {
             PrivateKey::P256(k) => k.public_key().to_public_key_der().map_err(e)?.as_bytes().to_vec(),
             PrivateKey::P384(k) => k.public_key().to_public_key_der().map_err(e)?.as_bytes().to_vec(),
             PrivateKey::P521(k) => k.public_key().to_public_key_der().map_err(e)?.as_bytes().to_vec(),
+            PrivateKey::K256(k) => k.public_key().to_public_key_der().map_err(e)?.as_bytes().to_vec(),
             PrivateKey::Ed25519(k) => k.verifying_key().to_public_key_der().map_err(e)?.as_bytes().to_vec(),
             PrivateKey::Opaque { algorithm, spki, .. } => {
                 return spki.clone().ok_or_else(|| format!("the public key of this {algorithm} key cannot be worked out from the private key alone; read it from the certificate instead"));
@@ -684,7 +722,7 @@ impl PrivateKey {
     pub fn algorithm(&self) -> String {
         match self {
             PrivateKey::Rsa(_) => "RSA".into(),
-            PrivateKey::P256(_) | PrivateKey::P384(_) | PrivateKey::P521(_) => "ECDSA".into(),
+            PrivateKey::P256(_) | PrivateKey::P384(_) | PrivateKey::P521(_) | PrivateKey::K256(_) => "ECDSA".into(),
             PrivateKey::Ed25519(_) => "Ed25519".into(),
             PrivateKey::Opaque { algorithm, .. } => algorithm.clone(),
         }
@@ -693,7 +731,7 @@ impl PrivateKey {
     pub fn key_size(&self) -> u32 {
         match self {
             PrivateKey::Rsa(k) => (k.size() * 8) as u32,
-            PrivateKey::P256(_) => 256,
+            PrivateKey::P256(_) | PrivateKey::K256(_) => 256,
             PrivateKey::P384(_) => 384,
             PrivateKey::P521(_) => 521,
             PrivateKey::Ed25519(_) => 255,
@@ -706,6 +744,7 @@ impl PrivateKey {
             PrivateKey::P256(_) => Some("P-256".into()),
             PrivateKey::P384(_) => Some("P-384".into()),
             PrivateKey::P521(_) => Some("P-521".into()),
+            PrivateKey::K256(_) => Some("secp256k1".into()),
             PrivateKey::Ed25519(_) => Some("Curve25519".into()),
             PrivateKey::Opaque { curve, .. } => curve.clone(),
             PrivateKey::Rsa(_) => None,
@@ -727,9 +766,30 @@ impl PrivateKey {
             PrivateKey::P256(_) => SigAlg::Ecdsa(HashAlg::Sha256),
             PrivateKey::P384(_) => SigAlg::Ecdsa(HashAlg::Sha384),
             PrivateKey::P521(_) => SigAlg::Ecdsa(HashAlg::Sha512),
+            PrivateKey::K256(_) => SigAlg::Ecdsa(HashAlg::Sha256),
             PrivateKey::Ed25519(_) => SigAlg::Ed25519,
+            PrivateKey::Opaque { .. } if dsa_signing_key(self).is_some() => SigAlg::Dsa(HashAlg::Sha256),
             PrivateKey::Opaque { algorithm, .. } => return Err(format!("{algorithm} keys cannot be used for signing in Keystore Studio")),
         })
+    }
+
+    /// [`Self::default_sig_alg`] for a choice made in a form: "SHA256", "SHA384", "SHA512", or one
+    /// of those followed by "-PSS" for RSASSA-PSS (salt as long as the digest, RFC 4055). The
+    /// choice applies to RSA keys only; other keys have one natural algorithm.
+    pub fn sig_alg_for(&self, choice: Option<&str>) -> Res<SigAlg> {
+        let choice = choice.map(str::trim).filter(|c| !c.is_empty()).map(str::to_ascii_uppercase);
+        let (hash, pss) = match choice.as_deref() {
+            Some(c) => match c.strip_suffix("-PSS") {
+                Some(hash) => (parse_hash_name(Some(hash)), true),
+                None => (parse_hash_name(Some(c)), false),
+            },
+            None => (None, false),
+        };
+        if pss && matches!(self, PrivateKey::Rsa(_)) {
+            let hash = hash.ok_or("choose SHA-256, SHA-384 or SHA-512 for RSA-PSS")?;
+            return Ok(SigAlg::RsaPss { hash, salt_len: hash.output_len() });
+        }
+        self.default_sig_alg(hash)
     }
 
     /// Signs `msg`. ECDSA signatures are DER-encoded (X.509/CMS form); see [`Self::sign_jws`].
@@ -743,21 +803,52 @@ impl PrivateKey {
     }
 
     fn sign_inner(&self, alg: SigAlg, msg: &[u8], raw_ecdsa: bool) -> Res<Vec<u8>> {
-        use ecdsa_sign::sign_prehash;
         match (self, alg) {
-            (PrivateKey::Rsa(k), SigAlg::Rsa(hash)) => {
-                let digest = hash.digest(msg);
-                k.sign(pkcs1v15_scheme(hash), &digest).map_err(|err| format!("RSA signing failed: {err}"))
-            }
-            (PrivateKey::P256(k), SigAlg::Ecdsa(hash)) => sign_prehash::<p256::ecdsa::SigningKey, p256::ecdsa::Signature>(&p256::ecdsa::SigningKey::from(k), &hash.digest(msg), raw_ecdsa),
-            (PrivateKey::P384(k), SigAlg::Ecdsa(hash)) => sign_prehash::<p384::ecdsa::SigningKey, p384::ecdsa::Signature>(&p384::ecdsa::SigningKey::from(k), &hash.digest(msg), raw_ecdsa),
-            (PrivateKey::P521(k), SigAlg::Ecdsa(hash)) => {
-                let signing = p521::ecdsa::SigningKey::from_bytes(&k.to_bytes()).map_err(e)?;
-                sign_prehash::<p521::ecdsa::SigningKey, p521::ecdsa::Signature>(&signing, &hash.digest(msg), raw_ecdsa)
-            }
             (PrivateKey::Ed25519(k), SigAlg::Ed25519) => {
                 use ed25519_dalek::Signer;
                 Ok(k.sign(msg).to_bytes().to_vec())
+            }
+            (_, SigAlg::Ed25519) => Err(format!("{} cannot be produced with a {} key", alg.name(), self.algorithm())),
+            _ => self.sign_hashed(alg, &alg.hash().digest(msg), raw_ecdsa),
+        }
+    }
+
+    /// [`Self::sign`] over a message already hashed with the algorithm's hash. Not for Ed25519.
+    pub fn sign_digest(&self, alg: SigAlg, digest: &[u8]) -> Res<Vec<u8>> {
+        self.sign_hashed(alg, digest, false)
+    }
+
+    fn sign_hashed(&self, alg: SigAlg, digest: &[u8], raw_ecdsa: bool) -> Res<Vec<u8>> {
+        use ecdsa_sign::sign_prehash;
+        match (self, alg) {
+            (PrivateKey::Rsa(k), SigAlg::Rsa(hash)) => k.sign(pkcs1v15_scheme(hash), digest).map_err(|err| format!("RSA signing failed: {err}")),
+            (PrivateKey::Rsa(k), SigAlg::RsaPss { hash, salt_len }) => k.sign_with_rng(&mut rand::rngs::OsRng, pss_scheme(hash, salt_len), digest).map_err(|err| format!("RSA signing failed: {err}")),
+            (PrivateKey::P256(k), SigAlg::Ecdsa(_)) => sign_prehash::<p256::ecdsa::SigningKey, p256::ecdsa::Signature>(&p256::ecdsa::SigningKey::from(k), &widen(digest, 32), raw_ecdsa),
+            (PrivateKey::P384(k), SigAlg::Ecdsa(_)) => sign_prehash::<p384::ecdsa::SigningKey, p384::ecdsa::Signature>(&p384::ecdsa::SigningKey::from(k), &widen(digest, 48), raw_ecdsa),
+            (PrivateKey::K256(k), SigAlg::Ecdsa(_)) => sign_prehash::<k256::ecdsa::SigningKey, k256::ecdsa::Signature>(&k256::ecdsa::SigningKey::from(k), &widen(digest, 32), raw_ecdsa),
+            (PrivateKey::Opaque { .. }, SigAlg::Dsa(hash)) if hash != HashAlg::Sha1 && dsa_signing_key(self).is_some() => {
+                let key = dsa_signing_key(self).expect("checked by the guard");
+                let signature = match hash {
+                    HashAlg::Sha224 => key.sign_prehashed_rfc6979::<Sha224>(digest),
+                    HashAlg::Sha384 => key.sign_prehashed_rfc6979::<Sha384>(digest),
+                    HashAlg::Sha512 => key.sign_prehashed_rfc6979::<Sha512>(digest),
+                    _ => key.sign_prehashed_rfc6979::<Sha256>(digest),
+                }
+                .map_err(|err| format!("DSA signing failed: {err}"))?;
+                if raw_ecdsa {
+                    return Err("DSA has no JWS signature form".into());
+                }
+                Ok(yasna::construct_der(|w| {
+                    w.write_sequence(|w| {
+                        for v in [signature.r(), signature.s()] {
+                            w.next().write_bigint_bytes(&v.to_bytes_be(), true);
+                        }
+                    })
+                }))
+            }
+            (PrivateKey::P521(k), SigAlg::Ecdsa(_)) => {
+                let signing = p521::ecdsa::SigningKey::from_bytes(&k.to_bytes()).map_err(e)?;
+                sign_prehash::<p521::ecdsa::SigningKey, p521::ecdsa::Signature>(&signing, &widen(digest, 66), raw_ecdsa)
             }
             (_, alg) => Err(format!("{} cannot be produced with a {} key", alg.name(), self.algorithm())),
         }
@@ -798,6 +889,9 @@ impl PrivateKey {
                 obj.insert("d".into(), enc(&k.to_bytes()).into());
             }
             PrivateKey::P521(k) => {
+                obj.insert("d".into(), enc(&k.to_bytes()).into());
+            }
+            PrivateKey::K256(k) => {
                 obj.insert("d".into(), enc(&k.to_bytes()).into());
             }
             PrivateKey::Ed25519(k) => {
@@ -846,7 +940,9 @@ fn opaque_key(parts: &Pkcs8, der: &[u8]) -> PrivateKey {
             ("RSASSA-PSS".to_string(), bits, None, public.map(|(_, pkcs1)| wrap_spki(&parts.alg_der, &pkcs1)))
         }
         a if a == oids::ED448 => ("Ed448".to_string(), 456, Some("Curve448".to_string()), stored_public()),
-        a if a == oids::X25519 => ("X25519".to_string(), 255, Some("Curve25519".to_string()), stored_public()),
+        a if a == oids::X25519 => {
+            ("X25519".to_string(), 255, Some("Curve25519".to_string()), stored_public().or_else(|| x25519_public(&parts.private_key).map(|public| wrap_spki(&parts.alg_der, &public))))
+        }
         a if a == oids::X448 => ("X448".to_string(), 448, Some("Curve448".to_string()), stored_public()),
         a => (oids::post_quantum_name(a).map(String::from).unwrap_or_else(|| oids::oid_str(a)), 0, None, stored_public()),
     };
@@ -876,8 +972,64 @@ fn rsa_public_of_private(pkcs1: &[u8]) -> Option<(u32, Vec<u8>)> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// DSA: enough to carry keys and check signatures, never to sign.
+// X25519: generated and stored; it is a key agreement algorithm, so it never signs.
 // ---------------------------------------------------------------------------------------------
+
+/// The public key of an X25519 `CurvePrivateKey` (an OCTET STRING of 32 bytes, RFC 8410).
+fn x25519_public(private_key: &[u8]) -> Option<[u8; 32]> {
+    check_der_lengths(private_key).ok()?;
+    let scalar: [u8; 32] = yasna::parse_der(private_key, |r| r.read_bytes()).ok()?.try_into().ok()?;
+    Some(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(scalar)).to_bytes())
+}
+
+fn generate_x25519() -> Res<PrivateKey> {
+    let secret = zeroize::Zeroizing::new(x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng).to_bytes());
+    let alg_der = algorithm_id_der(oids::X25519, None);
+    PrivateKey::from_pkcs8_der(&wrap_pkcs8(&alg_der, &yasna::construct_der(|w| w.write_bytes(secret.as_ref()))))
+}
+
+// ---------------------------------------------------------------------------------------------
+// DSA: FIPS 186-5 retired it for new signatures; it is here for the systems that still ask.
+// ---------------------------------------------------------------------------------------------
+
+fn generate_dsa(bits: u32) -> Res<PrivateKey> {
+    let size = match bits {
+        2048 => dsa::KeySize::DSA_2048_256,
+        3072 => dsa::KeySize::DSA_3072_256,
+        _ => return Err("DSA keys are generated with 2048 or 3072 bits".into()),
+    };
+    let mut rng = rand::rngs::OsRng;
+    let components = dsa::Components::generate(&mut rng, size);
+    let key = dsa::SigningKey::generate(&mut rng, components);
+    let c = key.verifying_key().components();
+    let params = yasna::construct_der(|w| {
+        w.write_sequence(|w| {
+            for v in [c.p(), c.q(), c.g()] {
+                w.next().write_bigint_bytes(&v.to_bytes_be(), true);
+            }
+        })
+    });
+    PrivateKey::from_pkcs8_der(&wrap_pkcs8(&algorithm_id_der(oids::DSA, Some(&params)), &uint_der(key.x())))
+}
+
+/// The signing key of an opaque key that is a well-formed DSA key.
+fn dsa_signing_key(key: &PrivateKey) -> Option<dsa::SigningKey> {
+    let PrivateKey::Opaque { pkcs8, .. } = key else { return None };
+    let parts = Pkcs8::parse(pkcs8).ok()?;
+    if parts.alg.oid != oids::DSA {
+        return None;
+    }
+    // The size limits of `parse_dsa_params` apply before any arithmetic.
+    let p = parse_dsa_params(parts.alg.params.as_deref()?)?;
+    let x = der_uint(&parts.private_key)?;
+    if x >= p.q {
+        return None;
+    }
+    let y = p.g.modpow(&x, &p.p);
+    let components = dsa::Components::from_components(p.p, p.q, p.g).ok()?;
+    let public = dsa::VerifyingKey::from_components(components, y).ok()?;
+    dsa::SigningKey::from_components(public, x).ok()
+}
 
 struct DsaParams {
     p: BigUint,
@@ -913,6 +1065,16 @@ fn der_uint(der: &[u8]) -> Option<BigUint> {
 
 fn uint_der(value: &BigUint) -> Vec<u8> {
     yasna::construct_der(|w| w.write_bigint_bytes(&value.to_bytes_be(), true))
+}
+
+/// The private value x of a DSA key, big-endian, when `key` is one.
+pub fn dsa_private_value(key: &PrivateKey) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let PrivateKey::Opaque { pkcs8, .. } = key else { return None };
+    let parts = Pkcs8::parse(pkcs8).ok()?;
+    if parts.alg.oid != oids::DSA {
+        return None;
+    }
+    der_uint(&parts.private_key).map(|x| zeroize::Zeroizing::new(x.to_bytes_be()))
 }
 
 /// (bits of p, DER INTEGER y) for a DSA private key: y = g^x mod p.
@@ -1001,6 +1163,7 @@ mod ecdsa_sign {
     impl_sig!(p256::ecdsa::Signature);
     impl_sig!(p384::ecdsa::Signature);
     impl_sig!(p521::ecdsa::Signature);
+    impl_sig!(k256::ecdsa::Signature);
 
     pub fn sign_prehash<K: PrehashSigner<S>, S: EcSig>(key: &K, digest: &[u8], raw: bool) -> Res<Vec<u8>> {
         let sig: S = key.sign_prehash(digest).map_err(|err| format!("ECDSA signing failed: {err}"))?;
@@ -1030,7 +1193,9 @@ fn pss_scheme(hash: HashAlg, salt_len: usize) -> Pss {
 
 pub fn normalize_curve(name: &str) -> Option<String> {
     let n = name.to_ascii_uppercase().replace(['-', '_', ' '], "");
-    if n.contains("256R1") || n.contains("PRIME256V1") || n == "P256" || n.contains("(P256)") {
+    if n.contains("256K1") {
+        Some("secp256k1".into())
+    } else if n.contains("256R1") || n.contains("PRIME256V1") || n == "P256" || n.contains("(P256)") {
         Some("P-256".into())
     } else if n.contains("384") {
         Some("P-384".into())
@@ -1185,6 +1350,7 @@ pub fn public_key_info(spki: &[u8]) -> Res<PublicKeyInfo> {
             PublicKeyInfo { algorithm: "DSA".into(), key_size: size, curve: None, is_post_quantum: false }
         }
         a => match oids::post_quantum_name(a) {
+            // The size is that of the encoded public key.
             Some(name) => PublicKeyInfo { algorithm: name.into(), key_size: (bits.len() * 8) as u32, curve: None, is_post_quantum: true },
             None => PublicKeyInfo { algorithm: oids::oid_str(a), key_size: (bits.len() * 8) as u32, curve: None, is_post_quantum: false },
         },
@@ -1219,47 +1385,87 @@ pub fn verify_jws(spki: &[u8], alg: SigAlg, msg: &[u8], sig: &[u8]) -> Res<bool>
 }
 
 fn verify_inner(spki: &[u8], alg: SigAlg, msg: &[u8], sig: &[u8], raw_ecdsa: bool) -> Res<bool> {
+    if let SigAlg::PostQuantum(parameters) = alg {
+        // The signature algorithm and the key carry the same identifier.
+        let (key_alg, _, key) = split_spki(spki)?;
+        if key_alg != parameters.arcs {
+            return Ok(false);
+        }
+        return crate::pqc::verify(parameters, &key, msg, sig);
+    }
+    if alg == SigAlg::Ed25519 {
+        use ed25519_dalek::Verifier;
+        let key = ed25519_dalek::VerifyingKey::from_public_key_der(spki).map_err(e)?;
+        let Ok(sig) = ed25519_dalek::Signature::from_slice(sig) else { return Ok(false) };
+        return Ok(key.verify(msg, &sig).is_ok());
+    }
+    check_digest(spki, alg, &alg.hash().digest(msg), sig, raw_ecdsa)
+}
+
+/// [`verify`] when the message has already been hashed with the algorithm's hash, as for a file
+/// read in pieces. Not for Ed25519, which signs the message itself. ECDSA signatures are DER.
+pub fn verify_digest(spki: &[u8], alg: SigAlg, digest: &[u8], sig: &[u8]) -> Res<bool> {
+    check_digest(spki, alg, digest, sig, false)
+}
+
+fn check_digest(spki: &[u8], alg: SigAlg, digest: &[u8], sig: &[u8], raw_ecdsa: bool) -> Res<bool> {
     use p256::ecdsa::signature::hazmat::PrehashVerifier;
     match alg {
         SigAlg::Rsa(hash) => {
             let key = rsa_public_from_spki(spki)?;
-            Ok(key.verify(pkcs1v15_scheme(hash), &hash.digest(msg), sig).is_ok())
+            Ok(key.verify(pkcs1v15_scheme(hash), digest, sig).is_ok())
         }
         SigAlg::RsaPss { hash, salt_len } => {
             let key = rsa_public_from_spki(spki)?;
-            Ok(key.verify(pss_scheme(hash, salt_len), &hash.digest(msg), sig).is_ok())
+            Ok(key.verify(pss_scheme(hash, salt_len), digest, sig).is_ok())
         }
-        SigAlg::Dsa(hash) => dsa_verify(spki, &hash.digest(msg), sig),
-        SigAlg::Ecdsa(hash) => {
+        SigAlg::Dsa(_) => dsa_verify(spki, digest, sig),
+        SigAlg::Ecdsa(_) => {
             let info = public_key_info(spki)?;
-            let digest = hash.digest(msg);
             macro_rules! ec_verify {
-                ($m:ident) => {{
+                ($m:ident, $field:literal) => {{
                     // From the point, not the SPKI: the crates accept a named curve only, and
                     // LibreSSL writes the curve's parameters out in full.
                     let (_, _, point) = split_spki(spki)?;
                     let key = $m::ecdsa::VerifyingKey::from_sec1_bytes(&point).map_err(e)?;
                     let parsed = if raw_ecdsa { $m::ecdsa::Signature::from_slice(sig) } else { $m::ecdsa::Signature::from_der(sig) };
                     Ok(match parsed {
-                        Ok(s) => key.verify_prehash(&digest, &s).is_ok(),
+                        Ok(s) => key.verify_prehash(&widen(digest, $field), &s).is_ok(),
                         Err(_) => false,
                     })
                 }};
             }
             match info.curve.as_deref() {
-                Some("P-256") => ec_verify!(p256),
-                Some("P-384") => ec_verify!(p384),
-                Some("P-521") => ec_verify!(p521),
+                Some("P-256") => ec_verify!(p256, 32),
+                Some("P-384") => ec_verify!(p384, 48),
+                Some("P-521") => ec_verify!(p521, 66),
+                Some("secp256k1") => {
+                    let (_, _, point) = split_spki(spki)?;
+                    let key = k256::ecdsa::VerifyingKey::from_sec1_bytes(&point).map_err(e)?;
+                    let parsed = if raw_ecdsa { k256::ecdsa::Signature::from_slice(sig) } else { k256::ecdsa::Signature::from_der(sig) };
+                    Ok(match parsed {
+                        // OpenSSL does not keep s in the low half, which this crate requires.
+                        Ok(s) => key.verify_prehash(&widen(digest, 32), &s.normalize_s().unwrap_or(s)).is_ok(),
+                        Err(_) => false,
+                    })
+                }
                 other => Err(format!("unsupported EC curve {}", other.unwrap_or("?"))),
             }
         }
-        SigAlg::Ed25519 => {
-            use ed25519_dalek::Verifier;
-            let key = ed25519_dalek::VerifyingKey::from_public_key_der(spki).map_err(e)?;
-            let Ok(sig) = ed25519_dalek::Signature::from_slice(sig) else { return Ok(false) };
-            Ok(key.verify(msg, &sig).is_ok())
-        }
+        SigAlg::Ed25519 => Err("Ed25519 signs the message itself, not a digest".into()),
+        SigAlg::PostQuantum(p) => Err(format!("{} signs the message itself, not a digest", p.name)),
     }
+}
+
+/// ECDSA reads the digest as an integer, so a digest much shorter than the field (SHA-256 on
+/// P-521) means the same with leading zeros, which the `ecdsa` crate needs to accept it.
+fn widen(digest: &[u8], field: usize) -> std::borrow::Cow<'_, [u8]> {
+    if digest.len() * 2 >= field {
+        return digest.into();
+    }
+    let mut wide = vec![0u8; field - digest.len()];
+    wide.extend_from_slice(digest);
+    wide.into()
 }
 
 /// True when `private` is the private half of the public key in `spki`.
@@ -1574,7 +1780,8 @@ mod tests {
 
     #[test]
     fn opaque_keys_report_their_size_and_never_panic_on_export() {
-        // A secp256k1 key in PKCS#8, with its public key inside the ECPrivateKey.
+        const BRAINPOOL: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 7];
+        // A brainpoolP256r1 key in PKCS#8, with its public key inside the ECPrivateKey.
         let point = [vec![4u8], vec![0x11; 32], vec![0x22; 32]].concat();
         let sec1 = yasna::construct_der(|w| {
             w.write_sequence(|w| {
@@ -1583,17 +1790,17 @@ mod tests {
                 w.next().write_tagged(Tag::context(1), |w| w.write_bitvec_bytes(&point, point.len() * 8));
             })
         });
-        let curve = yasna::construct_der(|w| w.write_oid(&oids::oid(oids::SECP256K1)));
+        let curve = yasna::construct_der(|w| w.write_oid(&oids::oid(BRAINPOOL)));
         let pkcs8 = wrap_pkcs8(&algorithm_id_der(oids::EC_PUBLIC_KEY, Some(&curve)), &sec1);
         let key = PrivateKey::from_pkcs8_der(&pkcs8).unwrap();
         assert!(!key.is_usable());
-        assert_eq!((key.algorithm().as_str(), key.key_size(), key.curve().as_deref()), ("EC (secp256k1)", 256, Some("secp256k1")));
-        assert_eq!(key.describe(), "EC (secp256k1) 256-bit");
+        assert_eq!((key.algorithm().as_str(), key.key_size(), key.curve().as_deref()), ("EC (brainpoolP256r1)", 256, Some("brainpoolP256r1")));
+        assert_eq!(key.describe(), "EC (brainpoolP256r1) 256-bit");
         assert_eq!(key.to_pkcs8_der().unwrap(), pkcs8, "an opaque key is carried byte for byte");
         let spki = key.public_key_der().unwrap();
         assert_eq!(split_spki(&spki).unwrap().2, point);
         // The public half is exportable; the private half says no instead of panicking.
-        assert!(key.public_jwk().is_ok());
+        assert!(key.public_jwk().unwrap_err().contains("not supported"));
         assert!(key.private_jwk().unwrap_err().contains("not supported"));
         assert!(key.default_sig_alg(None).is_err());
         // The same key as a bare SEC1 structure (curve inside) lands in the same place.
@@ -1601,11 +1808,11 @@ mod tests {
             w.write_sequence(|w| {
                 w.next().write_u8(1);
                 w.next().write_bytes(&[0x33; 32]);
-                w.next().write_tagged(Tag::context(0), |w| w.write_oid(&oids::oid(oids::SECP256K1)));
+                w.next().write_tagged(Tag::context(0), |w| w.write_oid(&oids::oid(BRAINPOOL)));
             })
         });
         let bare = PrivateKey::from_bytes(&to_pem("EC PRIVATE KEY", &sec1_named).into_bytes(), None).unwrap();
-        assert_eq!((bare.algorithm().as_str(), bare.key_size()), ("EC (secp256k1)", 256));
+        assert_eq!((bare.algorithm().as_str(), bare.key_size()), ("EC (brainpoolP256r1)", 256));
         assert!(bare.public_key_der().is_err(), "no public key was stored, and this curve is not computed on");
     }
 

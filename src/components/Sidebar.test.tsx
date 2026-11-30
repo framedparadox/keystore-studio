@@ -15,6 +15,7 @@ vi.mock("../state/store", () => ({
     settings: { theme: "light" },
     setTab: vi.fn(),
     openConverter: vi.fn(),
+    openToolbox: vi.fn(),
     updateSettings: vi.fn(),
   }),
 }));
@@ -50,7 +51,8 @@ describe("sidebar vault status", () => {
       const label = /aria-label="([^"]*)"/.exec(tag)?.[1];
       expect(label, id).toBeTruthy();
       expect(label, id).not.toMatch(/Ctrl|⌘/);
-      expect(tag, id).toMatch(/aria-keyshortcuts="Control\+\d"/);
+      // The number keys ran out before the Toolbox came.
+      if (id !== "toolbox") expect(tag, id).toMatch(/aria-keyshortcuts="Control\+\d"/);
     }
     expect(markup).toContain('aria-label="Vault, locked"');
     expect(markup).toContain('aria-label="Keystores"');

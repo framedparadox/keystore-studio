@@ -6,7 +6,8 @@ import { api, errorMessage, isDesktop } from "../lib/api";
 import { pickSavePath } from "../lib/files";
 import { cnOf, findIssuingCa, renewalTerm } from "../lib/keystore";
 import { csvField } from "../lib/csv";
-import { Finding, daysUntilExpiry, entryHealth, findingsFor, formatDuration, summarize } from "../lib/metrics";
+import { Finding, containerFindings, daysUntilExpiry, entryHealth, findingsFor, formatDuration, summarize } from "../lib/metrics";
+import { findingTone } from "../lib/toolbox";
 import { useStore } from "../state/store";
 import { Alert, Badge, Button, Card, CardHeader, Column, DataTable, EmptyState, KpiCard, Modal, Page, PageHeader, ScoreRing, Segmented, Select, Spinner, useToast } from "../components/ui";
 import { AlgorithmCell, EntryNameCell, ExpiryCell } from "../components/entry";
@@ -38,7 +39,7 @@ const RotateDialog: React.FC<{ target: Target | null; onClose: () => void }> = (
     setBusy(true);
     try {
       const [alg, param] = spec.split(":");
-      const rotated = await api.rotateKey(entry, alg, alg === "RSA" ? Number(param) : 0, alg === "ECDSA" ? param : null, issuer);
+      const rotated = await api.rotateKey(entry, alg, alg === "RSA" || alg === "DSA" ? Number(param) : 0, alg === "ECDSA" ? param : null, issuer);
       replaceEntry(ks.id, { ...rotated, id: entry.id, labels: entry.labels });
       toast.success(`Rotated '${entry.alias}' to ${rotated.algorithm} ${rotated.key_size}-bit${issuer ? `, re-issued by ${issuer.alias}` : " (self-signed)"}. Save ${ks.name} to keep it.`);
       onClose();
@@ -55,7 +56,7 @@ const RotateDialog: React.FC<{ target: Target | null; onClose: () => void }> = (
       onClose={onClose}
       icon={RotateCcw}
       title={`Rotate key of ${entry.alias}`}
-      description="Generates a new key and certificate with the same subject, SANs, usages and lifetime."
+      description="Generates a new key and certificate with the same subject, extensions and lifetime."
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
@@ -72,6 +73,8 @@ const RotateDialog: React.FC<{ target: Target | null; onClose: () => void }> = (
           <option value="RSA:3072">RSA 3072</option>
           <option value="RSA:4096">RSA 4096</option>
           <option value="Ed25519:0">Ed25519</option>
+          <option value="ECDSA:secp256k1">ECDSA secp256k1</option>
+          <option value="DSA:2048">DSA 2048 (legacy)</option>
         </Select>
         {selfSigned ? (
           <Alert tone="info">The current certificate is self-signed, so the new one will be self-signed too. Clients that pinned the old certificate must be updated.</Alert>
@@ -144,9 +147,8 @@ export const ScannerView: React.FC = () => {
           extended_key_usage: [],
           copy_requested_sans: true,
           copy_requested_usages: true,
-          crl_distribution_points: leaf?.crl_distribution_points ?? [],
-          ocsp_urls: leaf?.ocsp_urls ?? [],
-          ca_issuer_urls: leaf?.ca_issuer_urls ?? [],
+          // Every extension of the certificate being replaced is carried over.
+          renew_from_pem: leaf?.pem ?? null,
         },
         ca
       );
@@ -213,6 +215,7 @@ export const ScannerView: React.FC = () => {
     };
   }, [rows.length, runValidateChains]);
   const jksStores = keystores.filter((k) => !k.sealed && k.format === "JKS");
+  const containers = containerFindings(keystores);
 
   const exportReport = async () => {
     try {
@@ -224,6 +227,9 @@ export const ScannerView: React.FC = () => {
         for (const f of r.findings.length ? r.findings : [{ severity: "ok", title: "No findings", detail: "" } as unknown as Finding]) {
           lines.push([r.ks.path || r.ks.name, r.entry.alias, r.entry.entry_type, `${r.entry.algorithm} ${r.entry.key_size}`, r.entry.expiry_date, f.severity, f.title, f.detail].map((x) => esc(String(x))).join(","));
         }
+      }
+      for (const { keystore, finding: f } of containers) {
+        lines.push([keystore.path || keystore.name, "", "Keystore file", keystore.container?.format ?? "", "", f.severity, f.title, f.detail].map((x) => esc(String(x))).join(","));
       }
       await api.writeTextFile(path, lines.join("\n") + "\n");
       toast.success(`Saved the security report to ${path}`);
@@ -246,11 +252,11 @@ export const ScannerView: React.FC = () => {
             No findings
           </Badge>
         ) : (
-          <div className="space-y-1 whitespace-normal max-w-[380px]">
+          <div className="space-y-1 whitespace-normal min-w-[240px] max-w-[380px]">
+            {/* The detail wraps under the title: beside it, a long title left a column one word wide. */}
             {r.findings.slice(0, 3).map((f, i) => (
-              <div key={i} className="flex items-start gap-1.5 text-[12px]">
-                <Badge tone={SEVERITY_TONE[f.severity]}>{f.title}</Badge>
-                <span className="text-faint leading-5">{f.detail}</span>
+              <div key={i} className="text-[12px] leading-5">
+                <Badge tone={SEVERITY_TONE[f.severity]}>{f.title}</Badge> <span className="text-faint">{f.detail}</span>
               </div>
             ))}
           </div>
@@ -407,6 +413,30 @@ export const ScannerView: React.FC = () => {
           }
         />
       </Card>
+      {containers.length > 0 && (
+        <Card padded={false} className="mt-4 overflow-hidden" data-testid="audit-container">
+          <div className="px-5 py-3 border-b border-line">
+            <h3 className="text-[14px] font-semibold text-ink">Keystore file protection</h3>
+            <p className="text-[12px] text-faint">How each file on disk protects its contents. These do not count towards the health score.</p>
+          </div>
+          <ul className="divide-y divide-line">
+            {containers.map(({ keystore, finding }) => (
+              <li key={`${keystore.id}-${finding.title}`} className="px-5 py-3 flex items-start gap-3 text-[13px]">
+                <Badge tone={findingTone(finding.severity)} className="mt-0.5 capitalize">
+                  {finding.severity}
+                </Badge>
+                <div className="min-w-0 flex-1">
+                  <span className="font-semibold text-ink">{finding.title}</span> <span className="text-faint">· {keystore.name}</span>
+                  <p className="text-muted">{finding.detail}</p>
+                </div>
+                <Button size="sm" onClick={() => (selectKeystore(keystore.id), setTab("keystores"))}>
+                  Open
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
       <RotateDialog target={rotate} onClose={() => setRotate(null)} />
     </Page>
   );

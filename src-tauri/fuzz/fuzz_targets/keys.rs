@@ -4,6 +4,7 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    let _ = keystore_studio_lib::sshcert::parse_blob(data);
     let _ = keystore_studio_lib::keys::PrivateKey::from_bytes(data, Some("fuzz"));
     let _ = keystore_studio_lib::keys::PrivateKey::from_pkcs8_der(data);
     let _ = keystore_studio_lib::keys::public_key_info(data);
