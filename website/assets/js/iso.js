@@ -1333,20 +1333,21 @@
   }
 
   /* =====================================================================
-     7. PLATFORMS — three pedestals: Windows, macOS and Linux (Linux from source for now).
+     7. PLATFORMS — three pedestals: Windows, macOS and Linux. VERSION is printed on the boxes.
      ===================================================================== */
   function platforms(root) {
+    const VERSION = "1.0.1";
     const PL = [
-      { id: "windows", name: "Windows", sub: "x64", ready: true, ext: ".exe", arch: "x64" },
-      { id: "macos", name: "macOS", sub: "Apple silicon", ready: true, ext: ".dmg", arch: "arm64" },
-      { id: "linux", name: "Linux", sub: "x64 · arm64", ready: false },
+      { id: "windows", name: "Windows", sub: "x64 · x86", ready: true, ext: ".exe", arch: "x64" },
+      { id: "macos", name: "macOS", sub: "Apple · Intel", ready: true, ext: ".dmg", arch: "arm64" },
+      { id: "linux", name: "Linux", sub: "x64 · arm64", ready: true, ext: ".deb", arch: "x64" },
     ];
     const S = base(root, {
       W: 780,
       H: 460,
       ox: 390,
       oy: 300,
-      label: "Platforms: Windows and macOS available, Linux builds from source",
+      label: "Platforms: downloads for Windows, macOS and Linux",
     });
     const world = group(S.cam, "iso-plats");
     const D = 176;
@@ -1378,7 +1379,7 @@
         faces: p.ready ? "top front back left right" : "top bottom front back left right",
       });
       if (p.ready) {
-        faceText(box.f.top, "1.0.0", "iso-tl iso-inst-tl", -90);
+        faceText(box.f.top, VERSION, "iso-tl iso-inst-tl", -90);
         faceText(box.f.front, p.ext, "iso-inst-f");
         faceText(box.f.right, p.arch, "iso-inst-f");
         faceText(box.f.back, p.ext, "iso-inst-f");

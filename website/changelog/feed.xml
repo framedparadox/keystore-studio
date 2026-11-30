@@ -5,24 +5,26 @@
   <id>https://keystore-studio.app/changelog/</id>
   <link rel="self" type="application/atom+xml" href="https://keystore-studio.app/changelog/feed.xml" />
   <link rel="alternate" type="text/html" href="https://keystore-studio.app/changelog/" />
-  <updated>2026-11-28T00:00:00Z</updated>
+  <updated>2026-11-30T12:00:00Z</updated>
   <author>
-    <name>Keystore Studio contributors</name>
-    <uri>https://github.com/framedparadox/keystore-studio</uri>
+    <name>Ajay Kontham</name>
+    <uri>https://ajaykontham.com/</uri>
   </author>
   <icon>https://keystore-studio.app/assets/img/favicon-64.png</icon>
   <logo>https://keystore-studio.app/assets/img/icon.png</logo>
   <rights>MIT License</rights>
 
   <entry>
-    <title>Keystore Studio 1.0.1 (not yet released): security fixes that affect 1.0.0</title>
+    <title>Keystore Studio 1.0.1: security fixes, server checks and a toolbox</title>
     <id>https://keystore-studio.app/changelog/#v1.0.1</id>
     <link rel="alternate" type="text/html" href="https://keystore-studio.app/changelog/#v1.0.1" />
-    <updated>2026-11-28T00:00:00Z</updated>
-    <summary>Not yet released; the downloads are still 1.0.0. Lists security and data fixes that affect 1.0.0, and the new features in the source.</summary>
+    <link rel="related" type="text/html" href="https://github.com/framedparadox/keystore-studio/releases/tag/v1.0.1" />
+    <published>2026-11-30T03:35:34Z</published>
+    <updated>2026-11-30T12:00:00Z</updated>
+    <summary>Fixes security issues in 1.0.0, adds server checks and a Toolbox, and ships installers for Windows, macOS and Linux.</summary>
     <content type="html"><![CDATA[
-<p><b>1.0.1 is not released.</b> No date is set, and the downloads are still 1.0.0.</p>
-<p><b>Security, affecting 1.0.0:</b></p>
+<p><b>If you use 1.0.0, update.</b></p>
+<p><b>Security fixes since 1.0.0:</b></p>
 <ul>
 <li>OCSP responses could be forged or replayed, and an unverified one could be shown as good.</li>
 <li>TLS inspection could report "trusted" although the server did not prove it holds the key.</li>
@@ -32,7 +34,8 @@
 </ul>
 <p><b>Data fixes:</b> JCEKS secret keys written by 1.0.0 cannot be read by Java; traditional EC private key exports named no curve; keytool-made PKCS#12 files showed phantom entries.</p>
 <p><b>Added:</b> a Toolbox page, TLS options, STARTTLS, endpoint checks, a TLS scan, CT search, more key types and formats, issuance extensions and templates, CMS encryption and more.</p>
-<p><a href="https://keystore-studio.app/changelog/#v1.0.1">Full notes</a></p>
+<p><b>Installers:</b> Windows x64 and x86 (unsigned), macOS Apple silicon and Intel (not notarized), Linux x86_64 and ARM64.</p>
+<p><a href="https://keystore-studio.app/changelog/#v1.0.1">Full notes</a> · <a href="https://keystore-studio.app/downloads/">Get it</a></p>
 ]]></content>
   </entry>
 
@@ -57,7 +60,7 @@
 <li><b>Productivity.</b> Command palette, built-in terminal, tool detection, drag and drop, session restore, light, dark and system themes.</li>
 </ul>
 <p>Security and quality: interop tests against keytool, jarsigner, openssl and ssh-keygen; fuzzed parsers; a strict Content Security Policy; cargo deny dependency checks. Security and data bugs found since are listed under <a href="https://keystore-studio.app/changelog/#v1.0.1">1.0.1</a>.</p>
-<p><a href="https://keystore-studio.app/changelog/#v1.0.0">Full release notes</a> · <a href="https://keystore-studio.app/downloads/">Get it</a></p>
+<p><a href="https://keystore-studio.app/changelog/#v1.0.0">Full release notes</a> · <a href="https://github.com/framedparadox/keystore-studio/releases/tag/v1.0.0">1.0.0 files</a></p>
 ]]></content>
   </entry>
 </feed>

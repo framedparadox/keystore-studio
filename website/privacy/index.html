@@ -8,6 +8,7 @@
       name="description"
       content="Keystore Studio has no accounts and no telemetry. What it keeps on your computer, and every network request it makes, all of them started by you."
     />
+    <meta name="author" content="Ajay Kontham" />
     <meta name="theme-color" content="#fbfbfd" />
     <meta name="color-scheme" content="light dark" />
     <link rel="canonical" href="https://keystore-studio.app/privacy/" />
@@ -88,14 +89,13 @@
               passwords never leave your computer. Here is what it keeps, where, and when it talks to the network.
             </p>
             <p class="small reveal" style="--i: 3">
-              This page covers version 1.0.1, which is not yet released. Items marked <span class="ver">1.0.1</span> do not exist in the
-              1.0.0 download. Last updated 28 November 2026.
+              This page covers version 1.0.1. Last updated 30 November 2026.
             </p>
           </div>
           <div class="promise-grid">
             <div class="promise reveal" style="--i: 2"><span class="promise-v">0</span><p>accounts, sign-ins or licence servers</p></div>
             <div class="promise reveal" style="--i: 3"><span class="promise-v">0</span><p>telemetry, analytics or crash reports</p></div>
-            <div class="promise reveal" style="--i: 4"><span class="promise-v">8</span><p>kinds of network request, each started by you (4 in version 1.0.0)</p></div>
+            <div class="promise reveal" style="--i: 4"><span class="promise-v">8</span><p>kinds of network request, each started by you</p></div>
             <div class="promise reveal" style="--i: 5"><span class="promise-v">RAM</span><p>is where keystore contents and passwords live</p></div>
           </div>
         </div>
@@ -136,7 +136,7 @@
             </ul>
             <p>The app reads and writes only the files you open, save or export, and its own app data folder.</p>
             <p>
-              <span class="ver">1.0.1</span> <b>Toolbox → Operating system certificate stores</b> reads a store's certificates
+              <b>Toolbox → Operating system certificate stores</b> reads a store's certificates
               when you open it, and notes whether the system holds a private key for them. It never reads or exports a
               private key, changes nothing, and keeps nothing.
             </p>
@@ -163,8 +163,8 @@
             <ul class="list">
               <li>Settings, workspaces (a folder workspace includes its folder path), labels, and the paths of recent and open files.</li>
               <li>The certificates listed on the Certificates page (public certificates only).</li>
-              <li><span class="ver">1.0.1</span> Your issuance templates: certificate settings, which can include names such as domains and URLs, but no keys or passwords.</li>
-              <li><span class="ver">1.0.1</span> The list of servers you save for expiry checks (host, port and STARTTLS protocol; results are not saved), and whether you allowed Certificate Transparency search.</li>
+              <li>Your issuance templates: certificate settings, which can include names such as domains and URLs, but no keys or passwords.</li>
+              <li>The list of servers you save for expiry checks (host, port and STARTTLS protocol; results are not saved), and whether you allowed Certificate Transparency search.</li>
               <li>The vault, if you set one up: remembered keystore passwords, encrypted (see below).</li>
               <li>
                 A record of the certificates you issue as a CA (serial number, subject, key identifiers and expiry
@@ -182,6 +182,7 @@
                 </tbody>
               </table>
             </div>
+            <p>The Flatpak and Snap versions keep this folder inside their own folders, under <code>~/.var/app/io.keystorestudio.desktop/</code> and <code>~/snap/keystore-studio/</code>.</p>
             <p>
               A folder workspace reads the files in the folder you add and its subfolders to find keystores and
               certificates, and saves the folder's path. It changes nothing in the folder.
@@ -223,7 +224,7 @@
                 <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-tls" /></svg></span>
                 <div>
                   <h3>Inspecting a TLS server</h3>
-                  <p>In Examine, the app connects to the host and port, or address, you enter, the same way a browser or <code>openssl s_client</code> would. In 1.0.1, with STARTTLS it first sends the few protocol commands that start TLS, never a user name or password. A client certificate is sent only when you choose one for that connection and the server asks for it; it identifies you to that server.</p>
+                  <p>In Examine, the app connects to the host and port, or address, you enter, the same way a browser or <code>openssl s_client</code> would. With STARTTLS it first sends the few protocol commands that start TLS, never a user name or password. A client certificate is sent only when you choose one for that connection and the server asks for it; it identifies you to that server.</p>
                   <div class="net-meta"><span>To the server you name</span><span>When you inspect, or resolve its name</span></div>
                 </div>
               </li>
@@ -238,7 +239,7 @@
               <li class="net-item">
                 <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-clock" /></svg></span>
                 <div>
-                  <h3>Checking saved endpoints <span class="ver">1.0.1</span></h3>
+                  <h3>Checking saved endpoints</h3>
                   <p>Each server on your list is contacted as an inspection would be, without any client certificate. Nothing is checked on a schedule or in the background.</p>
                   <div class="net-meta"><span>To the servers on your list</span><span>When you press Check all or check one</span></div>
                 </div>
@@ -246,7 +247,7 @@
               <li class="net-item">
                 <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-term" /></svg></span>
                 <div>
-                  <h3>Scanning a TLS configuration <span class="ver">1.0.1</span></h3>
+                  <h3>Scanning a TLS configuration</h3>
                   <p>Many connections, one at a time, to the single server you entered, each sending a TLS hello (with the server name) and reading the reply. Nothing about you or your keys is sent, and results are not saved.</p>
                   <div class="net-meta"><span>To the one server you name</span><span>When you press Start scan</span></div>
                 </div>
@@ -254,7 +255,7 @@
               <li class="net-item">
                 <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-tls" /></svg></span>
                 <div>
-                  <h3>Fetching missing intermediate certificates <span class="ver">1.0.1</span></h3>
+                  <h3>Fetching missing intermediate certificates</h3>
                   <p>The app downloads from the addresses written in the certificates (usually the CA's web server), which shows that CA that someone at your address is looking at them. The app name and version are sent as the user agent.</p>
                   <div class="net-meta"><span>To the CA addresses listed first</span><span>When you press Fetch</span></div>
                 </div>
@@ -262,7 +263,7 @@
               <li class="net-item">
                 <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-shield" /></svg></span>
                 <div>
-                  <h3>Searching Certificate Transparency logs <span class="ver">1.0.1</span></h3>
+                  <h3>Searching Certificate Transparency logs</h3>
                   <p>Off until you allow it. Each search sends the domain you type, with the app name and version as the user agent, to crt.sh, a third-party service run by Sectigo, which also sees your IP address. Opening a result on crt.sh happens in your browser. Results are not saved.</p>
                   <div class="net-meta"><span>To crt.sh</span><span>Only after you allow it, per search</span></div>
                 </div>
@@ -271,7 +272,7 @@
                 <span class="os-badge os-badge-quiet"><svg aria-hidden="true"><use href="#g-shield" /></svg></span>
                 <div>
                   <h3>Checking revocation online</h3>
-                  <p>When you press <strong>Check revocation (OCSP)</strong>, or tick the revocation option when validating a chain, the app asks the OCSP responder named in the certificate, or downloads its CRL. In 1.0.1, <strong>Check</strong> and <strong>Check all</strong> in a certificate's Verify panel contact every OCSP responder and download every CRL each certificate names. An OCSP request carries the certificate's serial number and hashes of its issuer's name and key; a CRL download shows that someone at your address is checking certificates of that CA. Keys and passwords are not sent.</p>
+                  <p>When you press <strong>Check revocation (OCSP)</strong>, or tick the revocation option when validating a chain, the app asks the OCSP responder named in the certificate, or downloads its CRL. <strong>Check</strong> and <strong>Check all</strong> in a certificate's Verify panel contact every OCSP responder and download every CRL each certificate names. An OCSP request carries the certificate's serial number and hashes of its issuer's name and key; a CRL download shows that someone at your address is checking certificates of that CA. Keys and passwords are not sent.</p>
                   <div class="net-meta"><span>To the CA's OCSP or CRL server</span><span>Only when you ask</span></div>
                 </div>
               </li>
@@ -293,8 +294,7 @@
             </div>
             <p>
               The services you contact handle those requests under their own privacy policies.
-              On Windows, if WebView2 is missing, setup installs it: the published setup includes a copy, and a
-              setup you build yourself downloads it from Microsoft. The <span class="ver">1.0.1</span> command line tool
+              On Windows, if WebView2 is missing, setup downloads it from Microsoft. The command line tool
               <code>kstudio</code> contacts a server only when you give it one to check.
             </p>
           </section>
@@ -340,7 +340,7 @@
           <section id="control" aria-labelledby="h-control">
             <h2 id="h-control"><span class="sec-n">08</span>Your control.</h2>
             <ul class="list">
-              <li><b>Settings → Data → Reset app data</b> clears settings, workspaces, labels, recent files and the Certificates list, and in <span class="ver">1.0.1</span> issuance templates and saved endpoints.</li>
+              <li><b>Settings → Data → Reset app data</b> clears settings, workspaces, labels, recent files, the Certificates list, issuance templates and saved endpoints.</li>
               <li><b>Records of issued certificates</b> are deleted one by one in CA &amp; Signing.</li>
               <li><b>Resetting the vault</b> on the Vault page deletes the remembered passwords.</li>
               <li><b>Deleting the data folder</b> removes everything Keystore Studio keeps. Uninstalling the app leaves it in place.</li>
@@ -437,7 +437,7 @@
           </div>
         </div>
         <div class="footer-bottom">
-          <span>© <span data-year>2026</span> <a href="https://ajaykontham.com/" rel="noopener">Ajay Kontham</a>. Released under the MIT License.</span>
+          <span>© <span data-year>2026</span> <a href="https://ajaykontham.com/" rel="me noopener">Ajay Kontham</a> (<a href="https://github.com/framedparadox" rel="me noopener">Framed Paradox</a>). Released under the MIT License.</span>
           <span>Java is a trademark of Oracle. OpenSSL is a trademark of the OpenSSL Software Foundation. Keystore Studio is not affiliated with either.</span>
         </div>
       </div>
