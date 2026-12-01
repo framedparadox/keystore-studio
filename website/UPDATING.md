@@ -71,7 +71,8 @@ python3 scripts/website.py sync   # copies the used ones, deletes unused ones, s
 - [ ] `<title>`, description, Open Graph and Twitter tags.
 - [ ] Hero buttons, security note, version.
 - [ ] Sub-navigation title and the "What's new" link.
-- [ ] Three platform panels: file names, links, sizes (decimal MB), signing notes, install steps.
+- [ ] Every download link goes to `releases/tag/vX.Y.Z`, never to `releases/download/…`.
+- [ ] Three platform panels: file names, sizes (decimal MB), signing notes, install steps.
 - [ ] `#files`: every file on the release, with sizes and install commands.
 - [ ] Platform cards, build-from-source commands, requirements table.
 - [ ] Data folders and uninstall steps.
@@ -92,10 +93,12 @@ python3 scripts/website.py sync   # copies the used ones, deletes unused ones, s
       data. A policy change must also be in the app (`PrivacyPolicy.tsx`).
 - [ ] `feedback/index.html`: default value of the version field.
 - [ ] `apps/index.html`: closing sentence and link; any new app.
+- [ ] `about/index.html`: add a card under `#assets` for any new isometric scene.
 - [ ] `assets/js/iso.js`: `VERSION` and the platform list in `platforms()`.
 - [ ] `assets/js/pages.js`: the platform-picker note.
 - [ ] `sitemap.xml`: `lastmod` of the pages you changed; add new pages.
 - [ ] `README.md` in this folder, if files or the process changed.
+- [ ] `design.md`, if colours, type, components, scenes or games changed.
 
 ### Outside this folder (visitors reach these from the site)
 - [ ] Root `README.md`: download table, signing notes, requirements, release workflow description.
@@ -120,8 +123,8 @@ historically.
 cd website && python3 -m http.server 8000    # http://localhost:8000/
 ```
 
-- [ ] All six pages, in light and dark, on a wide and a phone-width window.
-- [ ] Downloads: switch between Windows, macOS and Linux; click at least one file per platform.
+- [ ] All seven pages, in light and dark, on a wide and a phone-width window.
+- [ ] Downloads: switch between Windows, macOS and Linux; each download link opens the new release.
 - [ ] No console errors.
 
 ## 6. Deploy and verify
