@@ -6,8 +6,9 @@
     <title>Changelog — Keystore Studio</title>
     <meta
       name="description"
-      content="What's new in Keystore Studio: the changes in 1.0.1, which is not released yet, including security fixes that affect 1.0.0, and the notes for 1.0.0, the first public release of 25 November 2026."
+      content="What's new in Keystore Studio by Ajay Kontham: 1.0.1 of 29 November 2026, with security fixes, server checks and a toolbox, and the notes for 1.0.0, the first public release."
     />
+    <meta name="author" content="Ajay Kontham" />
     <meta name="theme-color" content="#fbfbfd" />
     <meta name="color-scheme" content="light dark" />
     <link rel="canonical" href="https://keystore-studio.app/changelog/" />
@@ -21,7 +22,7 @@
     <meta property="og:title" content="Changelog — Keystore Studio" />
     <meta
       property="og:description"
-      content="The changes coming in 1.0.1 (not yet released), security fixes that affect 1.0.0, and the 1.0.0 release notes."
+      content="1.0.1: security fixes, server checks and a toolbox. Plus the 1.0.0 release notes."
     />
     <meta property="og:image" content="https://keystore-studio.app/assets/img/og.png" />
     <meta property="og:image:width" content="1200" />
@@ -29,7 +30,7 @@
     <meta property="og:image:alt" content="Keystore Studio app icon with the words: Keystore Studio. Java keystores and certificates, in one native app." />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Changelog — Keystore Studio" />
-    <meta name="twitter:description" content="Keystore Studio 1.0.0 release notes, and the changes coming in 1.0.1." />
+    <meta name="twitter:description" content="Keystore Studio 1.0.1 and 1.0.0 release notes." />
     <meta name="twitter:image" content="https://keystore-studio.app/assets/img/og.png" />
     <script src="../assets/js/theme-init.js"></script>
     <link rel="stylesheet" href="../assets/css/base.css" />
@@ -95,12 +96,12 @@
           <aside class="x-latest reveal-scale" style="--i: 2" aria-label="Latest release">
             <div class="x-latest-top">
               <span class="status status-ok"><span class="dot"></span>Latest</span>
-              <time datetime="2026-11-25">25 November 2026</time>
+              <time datetime="2026-11-29">29 November 2026</time>
             </div>
-            <p class="x-latest-v"><span class="x-latest-k">Version</span>1.0.0</p>
-            <p class="x-latest-sub">First public release. Download for Windows and Apple silicon Macs, or build from source on Linux.</p>
+            <p class="x-latest-v"><span class="x-latest-k">Version</span>1.0.1</p>
+            <p class="x-latest-sub">Security fixes, server checks and a new Toolbox. Downloads for Windows, macOS and Linux.</p>
             <div class="x-latest-actions">
-              <a class="btn btn-sm" href="#v1.0.0">Read the notes</a>
+              <a class="btn btn-sm" href="#v1.0.1">Read the notes</a>
               <a class="chip-link" href="feed.xml"><svg aria-hidden="true"><use href="#g-feed" /></svg>Atom feed</a>
             </div>
           </aside>
@@ -111,7 +112,7 @@
         <nav class="toc x-vindex" aria-label="Versions">
           <p class="toc-title">Versions</p>
           <ol>
-            <li><a href="#v1.0.1"><span class="x-vi-v">1.0.1</span><span class="x-vi-d">Not released</span></a></li>
+            <li><a href="#v1.0.1"><span class="x-vi-v">1.0.1</span><span class="x-vi-d">29 Nov 2026</span></a></li>
             <li><a href="#v1.0.0"><span class="x-vi-v">1.0.0</span><span class="x-vi-d">25 Nov 2026</span></a></li>
             <li><a href="#road"><span class="x-vi-v">Road to 1.0</span><span class="x-vi-d">Oct – Nov 2026</span></a></li>
             <li><a href="#next"><span class="x-vi-v">Coming next</span><span class="x-vi-d">Not yet dated</span></a></li>
@@ -121,34 +122,36 @@
         </nav>
 
         <div class="prose x-log">
-          <!-- ======================= 1.0.1 (not released) ======================= -->
+          <!-- ======================= 1.0.1 ======================= -->
           <article class="x-release" id="v1.0.1" aria-labelledby="v101-title">
             <header class="x-release-head">
               <div class="x-release-meta">
                 <span class="x-vbadge">1.0.1</span>
-                <span class="status status-warn"><span class="dot warn"></span>Not yet released</span>
+                <time datetime="2026-11-29">29 November 2026</time>
+                <span class="status status-ok"><span class="dot"></span>Latest</span>
                 <button class="x-anchor-btn" type="button" data-copy="https://keystore-studio.app/changelog/#v1.0.1" aria-label="Copy link to version 1.0.1"><svg aria-hidden="true"><use href="#g-link" /></svg><span data-copy-label>Copy link</span></button>
               </div>
               <h2 id="v101-title">Servers, a toolbox and security fixes.</h2>
               <p class="x-release-sum">
-                These changes are in the source code only. <strong>The downloads are still 1.0.0</strong>, and no
-                release date is set. Read <a class="text-link" href="#v1.0.1-security">Security</a> if you use 1.0.0.
+                Server checks, a new Toolbox, more keys and formats, and installers for more platforms.
+                <strong>It fixes security issues in 1.0.0</strong>: if you use 1.0.0, update, and read
+                <a class="text-link" href="#v1.0.1-security">Security</a>.
               </p>
               <p class="x-release-actions">
-                <a class="btn btn-sm btn-secondary" href="../downloads/#source">Build from source</a>
-                <a class="chip-link" href="https://github.com/framedparadox/keystore-studio" rel="noopener"><svg aria-hidden="true"><use href="#g-github" /></svg>Source on GitHub</a>
+                <a class="btn btn-sm" href="../downloads/"><svg aria-hidden="true"><use href="#g-download" /></svg>Get 1.0.1</a>
+                <a class="chip-link" href="https://github.com/framedparadox/keystore-studio/releases/tag/v1.0.1" rel="noopener"><svg aria-hidden="true"><use href="#g-github" /></svg>Release on GitHub</a>
               </p>
             </header>
 
             <h3 class="x-cat" id="v1.0.1-security"><span class="x-tag x-tag-sec">Security</span></h3>
 
             <div class="x-area">
-              <h4>Affects 1.0.0</h4>
+              <h4>Fixed since 1.0.0</h4>
               <ul class="x-entries">
                 <li><b>OCSP answers could be forged or replayed.</b> A response signed by a certificate that merely had the CA's name, or by any certificate the CA had issued, was accepted, and an old "good" answer was accepted for ever. The signer must now be the CA or its authorised, currently valid OCSP signer, and stale or replayed answers are reported as unknown.</li>
                 <li><b>An unverified OCSP answer could be shown as "Good".</b> It is now shown as unknown.</li>
                 <li><b>TLS inspection could say "trusted" without proof of the private key.</b> A server presenting another site's certificate chain was reported as trusted although the handshake failed. Trust now requires a completed handshake with a valid signature.</li>
-                <li><b>The release build contained the end-to-end test bridge.</b> If the <code>KEYSTORE_STUDIO_E2E</code> environment variable was set, the app listened on a local port and ran scripts sent to it without authentication. The bridge is now left out of release builds. On 1.0.0, keep that variable unset.</li>
+                <li><b>The release build contained the end-to-end test bridge.</b> If the <code>KEYSTORE_STUDIO_E2E</code> environment variable was set, the app listened on a local port and ran scripts sent to it without authentication. The bridge is now left out of release builds. If you must stay on 1.0.0, keep that variable unset.</li>
                 <li><b>Chain validation accepted chains it should reject:</b> unknown critical extensions, name constraints other than DNS and IP or on intermediate certificates, and MD5 or SHA-1 signatures. Valid cross-signed chains, which it could reject, now pass.</li>
                 <li><b>Opening a revocation list did not check who signed it.</b> A CRL must now be signed by the selected CA, and its number never lowers the next one.</li>
                 <li><b>A crafted PKCS#12 file could freeze opening</b> with a huge MAC iteration count. The count is now limited.</li>
@@ -165,6 +168,13 @@
 
             <h3 class="x-cat"><span class="x-tag x-tag-new">Added</span></h3>
 
+            <div class="x-area">
+              <h4>Installers</h4>
+              <ul class="x-entries">
+                <li><b>More platforms:</b> Intel Macs, 32-bit Windows, and Linux on x86_64 and ARM64.</li>
+                <li><b>More formats:</b> Windows .msi, macOS .pkg and zipped .app, and Linux .deb, .rpm, Arch package, AppImage, Flatpak, Snap and .tar.gz. <a href="../downloads/#files">All files</a>.</li>
+              </ul>
+            </div>
             <div class="x-area">
               <h4>Servers and TLS</h4>
               <ul class="x-entries">
@@ -215,6 +225,8 @@
                 <li>The audit's lifetime findings follow the public TLS limits that apply on the date a certificate was issued.</li>
                 <li>A certificate that a revocation check finds revoked is badged "Revoked" until the app closes.</li>
                 <li>TLS inspection tries further resolved addresses when the first cannot be reached.</li>
+                <li>The Windows setup downloads Microsoft WebView2 when it is missing instead of carrying a copy, so it is about 4.5 MB instead of 302 MB.</li>
+                <li>Unlike the 1.0.0 setup, the Windows installers are not code-signed.</li>
               </ul>
             </div>
 
@@ -246,9 +258,17 @@
                 <li><b>Algorithms:</b> no Ed448 or brainpool signing, and Ed448 signatures aren't verified. CMS signing has one signer and no PSS option.</li>
                 <li><b>Checks with limits:</b> certificate policies aren't evaluated; the TLS scan tests no implementation flaws; certificate checks are not a compliance test; app signature verification decides no trust or revocation.</li>
                 <li><b>Platforms:</b> the system store viewer has been run on macOS only. <code>kstudio</code> isn't in the installers.</li>
+                <li><b>Signing:</b> the Windows and Linux packages are unsigned, and the Mac app is signed ad hoc and not notarized. The .msix packages on the release can't be installed as they are.</li>
                 <li><a href="https://github.com/framedparadox/keystore-studio#limitations" rel="noopener">The full list is in the README</a>.</li>
               </ul>
             </div>
+
+            <h3 class="x-cat"><span class="x-tag">Pull requests</span></h3>
+            <ul class="x-prs">
+              <li><a href="https://github.com/framedparadox/keystore-studio/pull/12" rel="noopener"><svg aria-hidden="true"><use href="#g-pr" /></svg><span class="x-pr-n">#12</span><span>Add MSIX packaging support and enhance website content</span></a></li>
+              <li><a href="https://github.com/framedparadox/keystore-studio/pull/13" rel="noopener"><svg aria-hidden="true"><use href="#g-pr" /></svg><span class="x-pr-n">#13</span><span>Enhance certificate management, workspace functionality, and UI updates</span></a></li>
+              <li><a href="https://github.com/framedparadox/keystore-studio/pull/14" rel="noopener"><svg aria-hidden="true"><use href="#g-pr" /></svg><span class="x-pr-n">#14</span><span>Enhance certificate management, workspace functionality, and UI</span></a></li>
+            </ul>
           </article>
 
           <!-- ======================= 1.0.0 ======================= -->
@@ -257,7 +277,6 @@
               <div class="x-release-meta">
                 <span class="x-vbadge">1.0.0</span>
                 <time datetime="2026-11-25">25 November 2026</time>
-                <span class="status status-ok"><span class="dot"></span>Latest</span>
                 <button class="x-anchor-btn" type="button" data-copy="https://keystore-studio.app/changelog/#v1.0.0" aria-label="Copy link to version 1.0.0"><svg aria-hidden="true"><use href="#g-link" /></svg><span data-copy-label>Copy link</span></button>
               </div>
               <h2 id="v100-title">First public release.</h2>
@@ -266,7 +285,6 @@
                 Windows and Apple silicon Macs. No accounts, no telemetry, MIT licensed.
               </p>
               <p class="x-release-actions">
-                <a class="btn btn-sm" href="../downloads/"><svg aria-hidden="true"><use href="#g-download" /></svg>Get 1.0.0</a>
                 <a class="chip-link" href="https://github.com/framedparadox/keystore-studio/releases/tag/v1.0.0" rel="noopener"><svg aria-hidden="true"><use href="#g-github" /></svg>Release on GitHub</a>
               </p>
             </header>
@@ -445,18 +463,13 @@
             <ul class="x-next-grid">
               <li class="x-next-card">
                 <span class="status status-warn"><span class="dot warn"></span>Not yet</span>
-                <h3>Version 1.0.1</h3>
-                <p>The changes are in the source. <a href="#v1.0.1">Read what's in it</a>.</p>
-              </li>
-              <li class="x-next-card">
-                <span class="status status-warn"><span class="dot warn"></span>Not yet</span>
                 <h3>A notarized Mac app</h3>
-                <p>The 1.0.0 .dmg isn't notarized. <a href="../downloads/#macos">See how to open it</a>.</p>
+                <p>The Mac app isn't notarized yet. <a href="../downloads/#macos">See how to open it</a>.</p>
               </li>
               <li class="x-next-card">
                 <span class="status status-warn"><span class="dot warn"></span>Not yet</span>
-                <h3>Linux packages</h3>
-                <p>.deb, .rpm and .AppImage builds aren't published yet. <a href="../downloads/#linux">Build them from source</a>.</p>
+                <h3>Signed Windows installers</h3>
+                <p>The Windows installers aren't signed yet. <a href="../downloads/#windows">See how to check them</a>.</p>
               </li>
             </ul>
             <div class="x-feed-card">
@@ -525,7 +538,7 @@
           </div>
         </div>
         <div class="footer-bottom">
-          <span>© <span data-year>2026</span> <a href="https://ajaykontham.com/" rel="noopener">Ajay Kontham</a>. Released under the MIT License.</span>
+          <span>© <span data-year>2026</span> <a href="https://ajaykontham.com/" rel="me noopener">Ajay Kontham</a> (<a href="https://github.com/framedparadox" rel="me noopener">Framed Paradox</a>). Released under the MIT License.</span>
           <span>Java is a trademark of Oracle. OpenSSL is a trademark of the OpenSSL Software Foundation. Keystore Studio is not affiliated with either.</span>
         </div>
       </div>

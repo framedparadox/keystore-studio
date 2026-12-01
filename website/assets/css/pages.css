@@ -764,6 +764,25 @@
   padding: 0;
   color: var(--muted);
 }
+.files-title {
+  margin: 40px 0 14px;
+}
+.files-note {
+  margin-top: 24px;
+  max-width: 78ch;
+}
+.files-table {
+  min-width: 640px;
+  table-layout: fixed;
+}
+.files-table code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.files-table tbody th code {
+  font-weight: 400;
+  color: var(--muted);
+}
 .pick-note {
   margin: 0;
   font-size: 16px;
@@ -844,6 +863,7 @@
 }
 .pick-alt-links {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .chip-link {

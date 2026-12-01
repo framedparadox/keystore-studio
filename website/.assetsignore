@@ -16,3 +16,6 @@ downloads/*.rpm
 # Dev pages: scene test bench and the social-card source.
 iso-lab.html
 og.html
+
+# Maintainer notes: not part of the site.
+UPDATING.md

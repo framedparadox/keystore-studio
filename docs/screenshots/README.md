@@ -1,6 +1,6 @@
 # Screenshot gallery
 
-All 141 screenshots of Keystore Studio **1.0.1, which is not yet released**; the 1.0.0 download does not have every screen shown. Back to the [README](../../README.md).
+All 141 screenshots of Keystore Studio **1.0.1**. Back to the [README](../../README.md).
 
 They show the production interface and the real Rust engine with invented demo data. Network screens talk to servers on `127.0.0.1`; the Certificate Transparency search shows a recorded reply for `example.com`. Regenerate them with `pnpm screenshots` (see the README).
 
