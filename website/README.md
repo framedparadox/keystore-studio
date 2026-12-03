@@ -31,7 +31,7 @@ behave as they will when hosted. Python's server shows its own error page for mi
 | `changelog/feed.xml` | Atom feed of releases, linked from the changelog's `<head>`. One `<entry>` per release. |
 | `apps/index.html` | More apps: the developer's other Windows apps, VS Code extensions and MCP/CLI packages. |
 | `about/index.html` | About: the author (`#author`) and `#assets`: every isometric animation, each downloadable as one self-contained HTML file, and running previews of the five 404 games. |
-| `feedback/index.html` | Feedback form. It builds a `mailto:hello@keystore-studio.app` link in the browser and opens the visitor's mail app; there is no backend or form service. |
+| `feedback/index.html` | Feedback form. It builds a `mailto:dev@framedparadox.com` link in the browser and opens the visitor's mail app; there is no backend or form service. |
 | `support/index.html` | Support: in-app help, common problems, what to include in a bug report, and how to report a security issue in private. |
 | `404.html` | Not-found page, served for any missing path, with one of five isometric games picked at random (`?game=chain\|rotate\|network\|certs\|vault` picks one). Self-contained styles and root-absolute paths, so it renders at any path. |
 | `assets/js/404.js`, `assets/js/games.js` | The 404 page's requested-path line and its games (canvas; nothing stored or sent). `games.js` also draws the previews on the About page. |
@@ -85,7 +85,7 @@ The site is a Cloudflare Worker with static assets only (`wrangler.jsonc`), on
      `keystore-studio.app` zone and *R2: Edit*, and add it with your account ID as the repository
      secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
   3. Run the `website` workflow (Actions → Run workflow).
-  4. For feedback mail, route `hello@keystore-studio.app` to your inbox with Cloudflare Email Routing.
+  4. For feedback mail, route `dev@framedparadox.com` to your inbox with Cloudflare Email Routing.
 - **404:** `404.html` uses root-absolute paths (`/assets/…`, `/downloads/`) because it is served at
   any missing path. Locally it only renders correctly when served from the site root.
 

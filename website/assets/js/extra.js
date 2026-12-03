@@ -116,7 +116,7 @@
   const form = document.querySelector("form[data-feedback]");
   if (!form) return;
 
-  const TO = "hello@keystore-studio.app";
+  const TO = "dev@framedparadox.com";
   const MAX = 2000;
   const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const HINTS = {
