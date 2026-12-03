@@ -1668,7 +1668,7 @@
     cuboid(env, { x: -EW / 2, y: -ED / 2 + WT, z: 3, w: WT, d: ED - 2 * WT, h: EH - 3, cls: "is-ink iso-env-wall" });
     const side = cuboid(env, { x: EW / 2 - WT, y: -ED / 2 + WT, z: 3, w: WT, d: ED - 2 * WT, h: EH - 3, cls: "is-ink iso-env-wall" });
     cuboid(env, { x: -EW / 2, y: ED / 2 - WT, z: 3, w: EW, d: WT, h: EH - 3, cls: "is-ink iso-env-wall" });
-    faceText(side.f.right, "HELLO@KEYSTORE-STUDIO.APP", "iso-engrave iso-env-addr");
+    faceText(side.f.right, "dev@framedparadox.com", "iso-engrave iso-env-addr");
 
     const lpos = group(env, "", -EW / 2 + 16, -ED / 2 + 18, 3.5);
     const lift = group(lpos, "iso-letter-lift");
