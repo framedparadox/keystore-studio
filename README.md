@@ -11,7 +11,7 @@ Open, convert, sign, audit and inspect, with the cryptography running locally in
 
 Free and open source, MIT licensed
 
-[Website](https://keystore-studio.app/) · [Download](#download-and-install) · [Screenshots](docs/screenshots/README.md) · [Changelog](https://keystore-studio.app/changelog/) · [Privacy](https://keystore-studio.app/privacy/) · [Feedback](https://keystore-studio.app/feedback/)
+[Website](https://keystore-studio.app/) · [Download](#download-and-install) · [Screenshots](docs/screenshots/README.md) · [Changelog](https://keystore-studio.app/changelog/) · [Privacy](https://keystore-studio.app/privacy/) · [Support](https://keystore-studio.app/support/) · [Feedback](https://keystore-studio.app/feedback/)
 
 </div>
 
@@ -909,6 +909,7 @@ No dates yet.
 
 ## Feedback and support
 
+- **Support page:** [keystore-studio.app/support](https://keystore-studio.app/support/) for common problems and how to report them.
 - **Bugs and feature requests:** [open a GitHub issue](https://github.com/framedparadox/keystore-studio/issues)
   or use the [feedback form](https://keystore-studio.app/feedback/).
 - **Email:** `hello@keystore-studio.app`

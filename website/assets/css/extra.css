@@ -1,4 +1,4 @@
-/* Keystore Studio website — More apps, Changelog and Feedback pages.
+/* Keystore Studio website — More apps, Changelog, Feedback, About and Support pages.
    Builds on base.css tokens and reuses pages.css pieces (status pills, callouts, chip links,
    terminals, steps, the privacy-style table of contents). Monochrome; hue only as status. */
 
@@ -1826,5 +1826,158 @@ button.asset-get[hidden] {
 @media (max-width: 820px) {
   .asset-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ======================================================================
+   Support
+   ====================================================================== */
+.page-support .doc-hero .lede {
+  max-width: 62ch;
+}
+.support-note {
+  margin: 0;
+  font-size: 14px;
+  color: var(--muted);
+}
+.support-paths {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.support-paths .x-type p strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.support-links {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.support-addr {
+  margin: 4px 0 0;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.support-faq {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  gap: clamp(32px, 6vw, 96px);
+  align-items: start;
+}
+.support-faq .section-head {
+  position: sticky;
+  top: calc(var(--nav-h) + 40px);
+  margin-bottom: 0;
+}
+.page-support .faq-list {
+  interpolate-size: allow-keywords;
+  border-top: 1px solid var(--line-strong);
+}
+.page-support .qa {
+  border-bottom: 1px solid var(--line);
+}
+.page-support .qa summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 22px 0;
+  list-style: none;
+  cursor: pointer;
+  font-size: clamp(17px, 1.5vw, 20px);
+  font-weight: 600;
+  letter-spacing: -0.018em;
+  line-height: 1.35;
+}
+.page-support .qa summary::-webkit-details-marker {
+  display: none;
+}
+.page-support .qa summary:hover {
+  color: var(--ink-2);
+}
+.page-support .qa-chev {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 5px;
+  border-radius: 50%;
+  background: var(--bg-3);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform var(--dur-3) var(--ease-spring), background-color var(--dur-2);
+}
+.page-support .qa[open] .qa-chev {
+  transform: rotate(180deg);
+  background: var(--ink);
+  color: var(--bg);
+}
+.page-support .qa::details-content {
+  block-size: 0;
+  overflow: hidden;
+  transition: block-size 480ms var(--ease-out), content-visibility 480ms allow-discrete;
+}
+.page-support .qa[open]::details-content {
+  block-size: auto;
+}
+.page-support .qa-body {
+  padding: 0 52px 24px 0;
+  color: var(--muted);
+  opacity: 0;
+  transform: translateY(-6px);
+  transition: opacity 420ms var(--ease-out) 60ms, transform 480ms var(--ease-out);
+}
+.page-support .qa[open] .qa-body {
+  opacity: 1;
+  transform: none;
+}
+.page-support .qa-body p {
+  margin: 0;
+}
+.page-support .qa-body p + p {
+  margin-top: 12px;
+}
+.page-support .qa-body code {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.support-narrow {
+  max-width: 760px;
+}
+.page-support #security .section-head {
+  margin-bottom: 28px;
+}
+.page-support #security .callout {
+  margin-bottom: 22px;
+}
+@media (max-width: 1000px) {
+  .support-paths {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 900px) {
+  .support-faq {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .support-faq .section-head {
+    position: static;
+  }
+  .page-support .qa-body {
+    padding-right: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .page-support .qa::details-content {
+    transition: none;
   }
 }
