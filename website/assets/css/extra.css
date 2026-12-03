@@ -1726,10 +1726,6 @@
   justify-content: center;
   gap: 8px;
 }
-.asset-status {
-  min-height: 1.5em;
-  margin: 0;
-}
 .asset-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1780,14 +1776,6 @@
 }
 .asset-text .asset-hint {
   color: var(--muted);
-}
-button.asset-get {
-  border: 0;
-  cursor: pointer;
-  font-family: inherit;
-}
-button.asset-get[hidden] {
-  display: none;
 }
 .asset-games-head {
   margin-top: clamp(72px, 9vw, 120px);
