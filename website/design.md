@@ -276,11 +276,10 @@ the page's tokens.
 
 ## 11. About page assets
 
-- **Animations:** every scene from section 9, live. Wide scenes span both columns. "Download .html"
-  (`assets/js/about.js`) assembles one self-contained file in the browser from `base.css`, `iso.css`
-  and `iso.js`, with a licence notice. It follows the system theme and works offline.
+- **Animations:** every scene from section 9, live. Wide scenes span both columns. Copyright Ajay
+  Kontham. They follow the system theme.
 - **404 games:** a card per game showing it running by itself (`canvas[data-preview="<id>"]`), with a
-  Play link to `404.html?game=<id>`. Previews animate only while on screen. They are not downloads.
+  Play link to `404.html?game=<id>`. Previews animate only while on screen.
 
 ## 12. Accessibility
 
