@@ -733,6 +733,13 @@ rustup target add aarch64-pc-windows-msvc
 pnpm tauri build --target aarch64-pc-windows-msvc --bundles nsis
 ```
 
+**Detailed Windows build and signing guide:** [docs/WINDOWS-BUILD-SIGNING.md](docs/WINDOWS-BUILD-SIGNING.md).
+To build and sign NSIS, MSI, and MSIX for both x64 and x86 on Windows:
+
+```powershell
+pnpm build:windows:all:signed
+```
+
 **Linux:** build on the oldest distribution you want to support, because the binary links against that
 system's glibc and WebKitGTK. For ARM64, build on an ARM64 machine with the same commands.
 [`scripts/installers/`](scripts/installers/) holds scripts that build several package formats at once.
