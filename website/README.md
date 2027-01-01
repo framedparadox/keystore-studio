@@ -30,8 +30,9 @@ behave as they will when hosted. Python's server shows its own error page for mi
 | `changelog/index.html` | Changelog: one `<article id="v<version>">` per release (categorised entries, known limitations, pull requests), the "Road to 1.0" timeline from the commit history, and "Coming next". |
 | `changelog/feed.xml` | Atom feed of releases, linked from the changelog's `<head>`. One `<entry>` per release. |
 | `apps/index.html` | More apps: the developer's other Windows apps, VS Code extensions and MCP/CLI packages. |
-| `about/index.html` | About: the author (`#author`) and `#assets`: every isometric animation, each downloadable as one self-contained HTML file, and running previews of the five 404 games. |
-| `feedback/index.html` | Feedback form. It builds a `mailto:hello@keystore-studio.app` link in the browser and opens the visitor's mail app; there is no backend or form service. |
+| `about/index.html` | About: the author (`#author`) and `#assets`: every isometric animation (copyright Ajay Kontham) and running previews of the five 404 games. |
+| `feedback/index.html` | Feedback form. It builds a `mailto:dev@framedparadox.com` link in the browser and opens the visitor's mail app; there is no backend or form service. |
+| `support/index.html` | Support: in-app help, common problems, what to include in a bug report, and how to report a security issue in private. |
 | `404.html` | Not-found page, served for any missing path, with one of five isometric games picked at random (`?game=chain\|rotate\|network\|certs\|vault` picks one). Self-contained styles and root-absolute paths, so it renders at any path. |
 | `assets/js/404.js`, `assets/js/games.js` | The 404 page's requested-path line and its games (canvas; nothing stored or sent). `games.js` also draws the previews on the About page. |
 | `design.md` | Design reference for the site. Not deployed. |
@@ -39,8 +40,7 @@ behave as they will when hosted. Python's server shows its own error page for mi
 | `assets/css/base.css` | Tokens, type, buttons, nav, footer, reveal utilities. Shared by every page. |
 | `assets/css/sections.css`, `assets/js/sections.js` | Landing-page sections. |
 | `assets/css/iso.css`, `assets/js/iso.js` | Isometric 3D scenes (`<div class="iso-scene" data-scene="…">`), including `apps`, `changelog` and `feedback` for the pages below. Preview them all on `iso-lab.html`. |
-| `assets/css/extra.css`, `assets/js/extra.js` | More apps, Changelog and Feedback pages (layout, scene links, the feedback form's mailto builder). Loaded after `pages.css`/`pages.js`, whose tabs and table of contents they reuse. |
-| `assets/js/about.js` | About page downloads: builds each HTML file in the browser from `base.css`, `iso.css` and `iso.js`. Its page styles are in `extra.css`. |
+| `assets/css/extra.css`, `assets/js/extra.js` | More apps, Changelog, Feedback, About and Support pages (layout, scene links, the feedback form's mailto builder). Loaded after `pages.css`/`pages.js`, whose tabs and table of contents they reuse. The Support and About pages load the stylesheet only. |
 | `assets/img/apps/` | Icons of the developer's other apps, self-hosted so the pages make no third-party requests. |
 | `assets/css/pages.css`, `assets/js/pages.js` | Downloads and privacy pages. |
 | `assets/js/site.js` | Theme, nav, reveal on scroll, copy buttons, `:root[data-os]` detection. |
@@ -84,7 +84,7 @@ The site is a Cloudflare Worker with static assets only (`wrangler.jsonc`), on
      `keystore-studio.app` zone and *R2: Edit*, and add it with your account ID as the repository
      secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
   3. Run the `website` workflow (Actions → Run workflow).
-  4. For feedback mail, route `hello@keystore-studio.app` to your inbox with Cloudflare Email Routing.
+  4. For feedback mail, route `dev@framedparadox.com` to your inbox with Cloudflare Email Routing.
 - **404:** `404.html` uses root-absolute paths (`/assets/…`, `/downloads/`) because it is served at
   any missing path. Locally it only renders correctly when served from the site root.
 

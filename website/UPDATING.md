@@ -92,6 +92,7 @@ python3 scripts/website.py sync   # copies the used ones, deletes unused ones, s
 - [ ] `privacy/index.html`: version, "Last updated" date, network requests and their count, stored
       data. A policy change must also be in the app (`PrivacyPolicy.tsx`).
 - [ ] `feedback/index.html`: default value of the version field.
+- [ ] `support/index.html`: common problems and contact paths, if the behaviour they describe changed.
 - [ ] `apps/index.html`: closing sentence and link; any new app.
 - [ ] `about/index.html`: add a card under `#assets` for any new isometric scene.
 - [ ] `assets/js/iso.js`: `VERSION` and the platform list in `platforms()`.

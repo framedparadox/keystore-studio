@@ -47,10 +47,11 @@ and this file needs fixing.
 | `/apps/` | Developer's other apps | hero, `windows`, `vscode`, `cli` |
 | `/about/` | Author and assets | `author`, `assets` (animations, then `games`) |
 | `/feedback/` | Contact | `write`, `before` |
+| `/support/` | Help | hero, `where` (`app`, `site`, `contact`), `problems`, `report`, `security` |
 | any missing path | Not found | message, a game, links onward |
 
-**Primary navigation** (every page except 404): brand, Features, Privacy, Specs, Changelog, More apps,
-About, GitHub, theme button, Download button. The current page carries `aria-current="page"`; on the
+**Primary navigation** (every page except 404): brand, Features, Privacy, Specs, Changelog, Support,
+More apps, About, GitHub, theme button, Download button. The current page carries `aria-current="page"`; on the
 landing page the link for the section in view is marked as it scrolls past.
 
 **Footer:** brand blurb plus four link columns (Product, Get it, Trust, Open source), then author
@@ -134,8 +135,8 @@ semibold.
 
 | Width | What changes |
 | --- | --- |
-| 1000px and below | Landing sections drop to fewer columns |
-| 901–1000px | Navigation links tighten to stay on one line |
+| 1000px and below | Landing sections drop to fewer columns. Support path cards stack |
+| 901–1180px | Navigation links tighten to stay on one line. From 901–980px the type is 13px |
 | 900px and below | Navigation becomes a menu; the footer goes to two columns |
 | 820px and below | About animation grid becomes one column |
 | 980px / 640px | About game grid goes to two, then one column |
@@ -275,11 +276,10 @@ the page's tokens.
 
 ## 11. About page assets
 
-- **Animations:** every scene from section 9, live. Wide scenes span both columns. "Download .html"
-  (`assets/js/about.js`) assembles one self-contained file in the browser from `base.css`, `iso.css`
-  and `iso.js`, with a licence notice. It follows the system theme and works offline.
+- **Animations:** every scene from section 9, live. Wide scenes span both columns. Copyright Ajay
+  Kontham. They follow the system theme.
 - **404 games:** a card per game showing it running by itself (`canvas[data-preview="<id>"]`), with a
-  Play link to `404.html?game=<id>`. Previews animate only while on screen. They are not downloads.
+  Play link to `404.html?game=<id>`. Previews animate only while on screen.
 
 ## 12. Accessibility
 
@@ -301,8 +301,8 @@ This list describes intent and markup. It is not a record of a screen reader or 
 - **Script order:** `theme-init.js` in `<head>`; `site.js`, then page scripts, deferred. The 404 page
   skips `site.js`.
 - **Stylesheets:** `base.css` everywhere; `iso.css` where a scene appears; `sections.css` for the
-  landing page; `pages.css` for secondary pages; `extra.css` for More apps, Changelog, Feedback and
-  About.
+  landing page; `pages.css` for secondary pages; `extra.css` for More apps, Changelog, Feedback,
+  About and Support.
 - **Caching:** images for 7 days, CSS and JavaScript for an hour.
 - **Search:** each page has a title, description, canonical URL and social tags; add new pages to
   `sitemap.xml`.

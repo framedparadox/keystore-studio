@@ -622,14 +622,23 @@ kbd {
 .nav-menu-btn {
   display: none;
 }
-/* Just above the menu breakpoint the seven links need tighter spacing to stay on one line. */
-@media (min-width: 901px) and (max-width: 1000px) {
+/* Eight links: tighten from the menu breakpoint until they fit at full padding. */
+@media (min-width: 901px) and (max-width: 1180px) {
+  .nav-inner {
+    gap: 16px;
+  }
   .nav-links {
     gap: 0;
   }
   .nav-links a {
     padding: 0 8px;
     white-space: nowrap;
+  }
+}
+@media (min-width: 901px) and (max-width: 980px) {
+  .nav-links a {
+    padding: 0 6px;
+    font-size: 13px;
   }
 }
 @media (max-width: 900px) {

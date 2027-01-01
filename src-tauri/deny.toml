@@ -10,6 +10,9 @@ yanked = "deny"
 
 # Advisories accepted for now. Each needs a reason this app is not exploitable and a plan; an
 # empty list is the goal. Verified against `cargo deny check advisories` on 2026-11-23 (zip 9 and url 2.5.9 cleared the zip and url advisories; chrono was replaced by util::Civil).
+# Re-checked with cargo-deny 0.22 (the CI action) on 2026-12-03. That version reports unmaintained
+# advisories for workspace crates only, so ignores for transitive Tauri crates no longer match and
+# are not listed here.
 ignore = [
   # crypto-bigint 0.5.5: secret-dependent branches in operations meant to be constant-time.
   # This one is real rather than theoretical — crypto-bigint underlies ECDSA on P-256/384/521, so
@@ -34,13 +37,6 @@ ignore = [
   # x25519-dalek 3.0; revisit with that upgrade, and drop this entry if a release ever moves to
   # nightly. Added 2026-11-29.
   { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.x and releases build on stable; fix needs the dalek 3.0 upgrade" },
-
-  # Unmaintained transitive dependencies pulled in by Tauri, not chosen here and not reachable from
-  # the engine. They disappear when Tauri updates them.
-  { id = "RUSTSEC-2024-0370", reason = "proc-macro-error: build-time only, via a Tauri macro dependency" },
-  { id = "RUSTSEC-2026-0370", reason = "zvariant: Linux D-Bus support, via tauri-plugin-opener" },
-  { id = "RUSTSEC-2026-0371", reason = "zbus_names: Linux D-Bus support, via tauri-plugin-opener" },
-  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: Linux D-Bus support, via tauri-plugin-opener" },
 ]
 
 [licenses]

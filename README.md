@@ -916,9 +916,10 @@ No dates yet.
 
 ## Feedback and support
 
+- **Support page:** [keystore-studio.app/support](https://keystore-studio.app/support/) for common problems and how to report them.
 - **Bugs and feature requests:** [open a GitHub issue](https://github.com/framedparadox/keystore-studio/issues)
   or use the [feedback form](https://keystore-studio.app/feedback/).
-- **Email:** `hello@keystore-studio.app`
+- **Email:** `dev@framedparadox.com`
 - **Security vulnerabilities:** email the same address with **Security** in the subject, and keep the
   details out of public issues.
 
