@@ -17,4 +17,21 @@ docs/*
 
 # docs/ stays local, except the screenshots README.md links to.
 !docs/screenshots/
+!docs/WINDOWS-BUILD-SIGNING.md
 temp/*
+build/win/Keystore Studio_1.0.1_x64_en-US.msi
+build/win/Keystore Studio_1.0.1_x64-setup.exe
+build/win/Keystore Studio_1.0.1_x86_en-US.msi
+build/win/Keystore Studio_1.0.1_x86-setup.exe
+build/win/KeystoreStudio_1.0.1.0_x64.msix
+build/win/archive/Keystore.Studio_1.0.1_x64_en-US.msi
+build/win/archive/Keystore.Studio_1.0.1_x64-setup.exe
+build/win/archive/Keystore.Studio_1.0.1_x86_en-US.msi
+build/win/archive/Keystore.Studio_1.0.1_x86-setup.exe
+build/win/archive/KeystoreStudio_1.0.1.0_x64.msix
+build/win/archive/KeystoreStudio_1.0.1.0_x86.msix
+scripts/artifact-signing.json
+scripts/build-windows-all-signed.ps1
+scripts/build-windows-msix-signed.ps1
+scripts/build-windows-signed.ps1
+scripts/sign-windows.ps1

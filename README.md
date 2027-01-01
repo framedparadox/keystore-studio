@@ -11,7 +11,7 @@ Open, convert, sign, audit and inspect, with the cryptography running locally in
 
 Free and open source, MIT licensed
 
-[Website](https://keystore-studio.app/) · [Download](#download-and-install) · [Screenshots](docs/screenshots/README.md) · [Changelog](https://keystore-studio.app/changelog/) · [Privacy](https://keystore-studio.app/privacy/) · [Support](https://keystore-studio.app/support/) · [Feedback](https://keystore-studio.app/feedback/)
+[Website](https://keystore-studio.app/) · [Download](#download-and-install) · [Microsoft Store](https://apps.microsoft.com/detail/XP89301NM9DQF7) · [Screenshots](docs/screenshots/README.md) · [Changelog](https://keystore-studio.app/changelog/) · [Privacy](https://keystore-studio.app/privacy/) · [Feedback](https://keystore-studio.app/feedback/)
 
 </div>
 
@@ -80,7 +80,7 @@ command:
 
 | Platform | Installers | Signing |
 | --- | --- | --- |
-| **Windows** 10 and 11, x64 and x86 | setup `.exe`, `.msi` | **Not** code-signed |
+| **Windows** 10 and 11, x64 and x86 | [Microsoft Store](https://apps.microsoft.com/detail/XP89301NM9DQF7), setup `.exe`, `.msi` | **Not** code-signed |
 | **macOS** 11 or later, Apple silicon and Intel | `.dmg`, `.pkg`, zipped `.app` | Ad hoc only: **not** signed with an Apple Developer ID, **not** notarized |
 | **Linux** x86_64 and ARM64 | `.deb`, `.rpm`, Arch package, AppImage, Flatpak, Snap, `.tar.gz` | Not signed |
 
@@ -731,6 +731,13 @@ pnpm tauri build --target universal-apple-darwin --bundles dmg
 ```powershell
 rustup target add aarch64-pc-windows-msvc
 pnpm tauri build --target aarch64-pc-windows-msvc --bundles nsis
+```
+
+**Detailed Windows build and signing guide:** [docs/WINDOWS-BUILD-SIGNING.md](docs/WINDOWS-BUILD-SIGNING.md).
+To build and sign NSIS, MSI, and MSIX for both x64 and x86 on Windows:
+
+```powershell
+pnpm build:windows:all:signed
 ```
 
 **Linux:** build on the oldest distribution you want to support, because the binary links against that
